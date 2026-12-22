@@ -130,6 +130,73 @@ class HostJniTest(unittest.TestCase):
         self.assertEqual(trace.return_value, 32)  # 7 * 3 + 1 + 10 = 32
         self.assertTrue(any(e.kind == "host_call" and "helper" in e.target for e in trace.events))
 
+    def test_direct_byte_buffer_handlers(self) -> None:
+        arch = X86_64ArchSpec()
+        emu = EmuContextImpl(arch)
+        os_env = Win64PeOsEnv(probe_host_ntdll=False)
+        os_env.initialize(emu)
+        jni = JniHostAbi()
+        jni.install(emu, HostMode.CONCRETE)
+
+        payload = b"sekai-seed-12345"
+        buf_handle = jni.new_direct_byte_buffer(emu, payload)
+        code_va = 0x180003000
+        emu.memory.map(code_va, 0x1000, MemProt.RWX)
+        off_addr = jni.vtable_offset("GetDirectBufferAddress")
+        off_cap = jni.vtable_offset("GetDirectBufferCapacity")
+        off_new = jni.vtable_offset("NewDirectByteBuffer")
+
+        probe_asm = f"""
+            push rbx
+            push r12
+            sub rsp, 0x28
+            mov rbx, rcx
+            mov r12, rdx
+            mov rax, [rbx]
+            call [rax + {off_addr}]
+            mov rcx, rbx
+            mov rdx, r12
+            mov r12, rax
+            mov rax, [rbx]
+            call [rax + {off_cap}]
+            mov rcx, rbx
+            mov rdx, r12
+            mov r8, rax
+            mov rax, [rbx]
+            call [rax + {off_new}]
+            mov rdx, rax
+            mov rcx, rbx
+            mov rax, [rbx]
+            call [rax + {off_addr}]
+            add rsp, 0x28
+            pop r12
+            pop rbx
+            ret
+        """
+        emu.memory.write(code_va, assemble_x64(probe_asm, code_va))
+        stop = emu.call(code_va, (jni.env_ptr, buf_handle))
+        self.assertEqual(emu.memory.read(stop.return_value, len(payload)), payload)
+
+        # 非 DirectByteBuffer 句柄返回 0 / -1
+        bad_addr_asm = f"""
+            sub rsp, 0x28
+            mov rax, [rcx]
+            call [rax + {off_addr}]
+            add rsp, 0x28
+            ret
+        """
+        bad_cap_asm = f"""
+            sub rsp, 0x28
+            mov rax, [rcx]
+            call [rax + {off_cap}]
+            add rsp, 0x28
+            ret
+        """
+        emu.memory.write(code_va + 0x100, assemble_x64(bad_addr_asm, code_va + 0x100))
+        emu.memory.write(code_va + 0x200, assemble_x64(bad_cap_asm, code_va + 0x200))
+        self.assertEqual(emu.call(code_va + 0x100, (jni.env_ptr, 0)).return_value, 0)
+        self.assertEqual(emu.call(code_va + 0x200, (jni.env_ptr, 0)).return_value & 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF)
+
 
 if __name__ == "__main__":
     unittest.main()

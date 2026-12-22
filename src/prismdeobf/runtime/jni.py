@@ -455,6 +455,15 @@ class JniHostAbi:
         self._emu.memory.write(addr, data)
         return addr
 
+    def new_direct_byte_buffer(self, emu: EmuContext, data: bytes) -> int:
+        prev = self._emu
+        self._emu = emu
+        try:
+            addr = self._alloc_heap(data)
+        finally:
+            self._emu = prev
+        return self._alloc_handle(_JObj("java/nio/DirectByteBuffer", (addr, len(data))))
+
     def _record(self, kind: str, target: str, args: tuple[object, ...], result: object = None) -> None:
         self._events.append(HostEvent(kind=kind, target=target, args=args, result=result))
 
@@ -710,6 +719,26 @@ class JniHostAbi:
                 return 0
             if name in ("NewGlobalRef", "NewLocalRef", "NewWeakGlobalRef"):
                 return args.u64(1)
+            if name == "NewDirectByteBuffer":
+                addr = args.u64(1)
+                cap = args.i64(2)
+                if not addr or cap < 0:
+                    return 0
+                h = self._alloc_handle(_JObj("java/nio/DirectByteBuffer", (addr, cap)))
+                self._record("NewDirectByteBuffer", f"{addr:#x}", (cap,), h)
+                return h
+            if name == "GetDirectBufferAddress":
+                h = args.u64(1)
+                obj = self._h2o.get(h)
+                addr = int(obj.value[0]) if isinstance(obj, _JObj) and isinstance(obj.value, tuple) and len(obj.value) == 2 else 0
+                self._record("GetDirectBufferAddress", f"{h:#x}", (), addr)
+                return addr
+            if name == "GetDirectBufferCapacity":
+                h = args.u64(1)
+                obj = self._h2o.get(h)
+                cap = int(obj.value[1]) if isinstance(obj, _JObj) and isinstance(obj.value, tuple) and len(obj.value) == 2 else -1
+                self._record("GetDirectBufferCapacity", f"{h:#x}", (), cap)
+                return cap
             if name == "RegisterNatives":
                 cls_obj = self._h2o.get(args.u64(1))
                 owner = cls_obj.value if isinstance(cls_obj, _JObj) and isinstance(cls_obj.value, str) else "unknown"
