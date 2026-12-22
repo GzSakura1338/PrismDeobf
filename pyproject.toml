@@ -1,24 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "prismdeobf"
 version = "1.0.0"
-description = "可扩展 Native 层反混淆、模拟与字节码提升基座"
+description = "可扩展 Native 层反混淆、离线沙盒模拟与 JVM 字节码提升框架"
 requires-python = ">=3.11"
 readme = "README.md"
+dependencies = [
+    "unicorn>=2.0",
+    "capstone>=5.0",
+    "keystone-engine>=0.9",
+    "pefile>=2023.2",
+    "PyYAML>=6.0",
+]
+
+[project.scripts]
+prismdeobf = "prismdeobf.cli.main:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
 
 [tool.prismdeobf]
 schema_version = "prism.lift.v1"
-packages = [
-    "packages/prism-api/src",
-    "packages/prism-arch/src",
-    "packages/prism-emu/src",
-    "packages/prism-os/src",
-    "packages/prism-host/src",
-    "packages/prism-engine/src",
-    "packages/prism-analysis/src",
-    "packages/prism-ir/src",
-    "packages/prism-lifters/src",
-    "packages/prism-emitters/src",
-    "packages/prism-cli/src",
-    "packages/prism-sdk/src",
-    "packages/prism-sandbox/src",
-]

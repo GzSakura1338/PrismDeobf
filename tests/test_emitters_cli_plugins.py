@@ -7,14 +7,14 @@ import unittest
 
 import pefile
 
-from prism_cli import PrismPipelineBuilder, main as cli_main, write_reports
-from prism_sdk import assemble_x64, build_xor_packed_pe64
+from prismdeobf.cli import PrismPipelineBuilder, main as cli_main, write_reports
+from prismdeobf.fixtures import assemble_x64, build_xor_packed_pe64
 
 
 class EmittersCliAndPluginsTest(unittest.TestCase):
     def test_yaml_pipeline_with_demo_plugin_and_all_emitters(self) -> None:
         root = pathlib.Path(__file__).resolve().parent.parent
-        demo_dir = root / "examples" / "prism-plugin-demo"
+        demo_dir = root / "examples" / "demo-plugin"
         oep_code = assemble_x64(
             """
             mov eax, ecx

@@ -6,7 +6,7 @@ import tempfile
 import time
 import unittest
 
-from prism_api import (
+from prismdeobf.api import (
     FunctionUnit,
     HostMode,
     MemProt,
@@ -14,19 +14,19 @@ from prism_api import (
     SandboxPolicy,
     StopReason,
 )
-from prism_arch import X86_32ArchSpec
-from prism_cli import PrismPipelineBuilder
-from prism_emu import EmuContextImpl
-from prism_engine import PeBinaryImage
-from prism_host import JarMetadataIndex, JniHostAbi
-from prism_os import Win32PeOsEnv
-from prism_sandbox import OfflineSandboxServiceImpl, make_persona
-from prism_sdk import ClassSpec, assemble_x86, build_minimal_jar, build_xor_packed_pe32
+from prismdeobf.arch import X86_32ArchSpec
+from prismdeobf.cli import PrismPipelineBuilder
+from prismdeobf.runtime import EmuContextImpl
+from prismdeobf.engine import PeBinaryImage
+from prismdeobf.runtime import JarMetadataIndex, JniHostAbi
+from prismdeobf.runtime.os import Win32PeOsEnv
+from prismdeobf.sandbox import OfflineSandboxServiceImpl, make_persona
+from prismdeobf.fixtures import ClassSpec, assemble_x86, build_minimal_jar, build_xor_packed_pe32
 
 
 def _compile_and_verify_java_bundle(test: unittest.TestCase, bundle_path: pathlib.Path, out_root: pathlib.Path, expected_token: str) -> None:
     root = pathlib.Path(__file__).resolve().parent.parent
-    bridge_src = root / "bridges" / "deobfuscator-master-bridge" / "src"
+    bridge_src = root / "bridge"
     asm_root = pathlib.Path(r"C:\Users\13366\.m2\repository\org\ow2\asm")
     asm_jars = [
         asm_root / "asm" / "9.10.1" / "asm-9.10.1.jar",

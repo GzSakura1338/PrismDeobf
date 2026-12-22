@@ -3,11 +3,11 @@ from __future__ import annotations
 import struct
 import unittest
 
-from prism_api import ExecBudget, MemProt, RuntimeFunctionEntry, StopReason
-from prism_arch import X86_64ArchSpec
-from prism_emu import EmuContextImpl
-from prism_os import LinuxX64OsEnv, Win64PeOsEnv
-from prism_sdk import ExtraSection, assemble_x64, build_minimal_pe64, build_xor_packed_pe64
+from prismdeobf.api import ExecBudget, MemProt, RuntimeFunctionEntry, StopReason
+from prismdeobf.arch import X86_64ArchSpec
+from prismdeobf.runtime import EmuContextImpl
+from prismdeobf.runtime.os import LinuxX64OsEnv, Win64PeOsEnv
+from prismdeobf.fixtures import ExtraSection, assemble_x64, build_minimal_pe64, build_xor_packed_pe64
 
 
 class _SimplePeView:
@@ -20,7 +20,7 @@ class _SimplePeView:
         self.entry_point = pe_res.image_base + pe_res.entry_rva
         self.size_of_image = pe.OPTIONAL_HEADER.SizeOfImage
         self.raw_bytes = pe_res.data
-        from prism_api import SectionInfo
+        from prismdeobf.api import SectionInfo
         self._secs = [
             SectionInfo(
                 name=s.Name.rstrip(b"\x00").decode(),

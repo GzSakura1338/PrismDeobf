@@ -6,8 +6,8 @@ import tempfile
 import time
 import unittest
 
-from prism_analysis import AnalysisCacheImpl
-from prism_api import (
+from prismdeobf.analysis import AnalysisCacheImpl
+from prismdeobf.api import (
     FunctionUnit,
     GateStatus,
     HostMode,
@@ -18,15 +18,15 @@ from prism_api import (
     SandboxEgressBlockedError,
     SandboxPolicy,
 )
-from prism_arch import X86_64ArchSpec
-from prism_cli import PrismPipelineBuilder
-from prism_emu import EmuContextImpl
-from prism_engine import NativeSessionImpl, RawBinaryImage
-from prism_host import JniHostAbi
-from prism_ir import IrTransactionManagerImpl
-from prism_os import Win64PeOsEnv
-from prism_sandbox import HostEgressGuard, OfflineSandboxServiceImpl, SandboxContainmentGate, make_persona
-from prism_sdk import assemble_x64
+from prismdeobf.arch import X86_64ArchSpec
+from prismdeobf.cli import PrismPipelineBuilder
+from prismdeobf.runtime import EmuContextImpl
+from prismdeobf.engine import NativeSessionImpl, RawBinaryImage
+from prismdeobf.runtime import JniHostAbi
+from prismdeobf.ir import IrTransactionManagerImpl
+from prismdeobf.runtime.os import Win64PeOsEnv
+from prismdeobf.sandbox import HostEgressGuard, OfflineSandboxServiceImpl, SandboxContainmentGate, make_persona
+from prismdeobf.fixtures import assemble_x64
 
 
 class SandboxIntegrationTest(unittest.TestCase):

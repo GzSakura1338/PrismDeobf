@@ -5,14 +5,14 @@ import subprocess
 import tempfile
 import unittest
 
-from prism_cli import PrismPipelineBuilder
-from prism_sdk import assemble_x64
+from prismdeobf.cli import PrismPipelineBuilder
+from prismdeobf.fixtures import assemble_x64
 
 
 class JavaBridgeEndToEndTest(unittest.TestCase):
     def test_native_x64_to_prism_ir_to_jvm_class_verify_exec(self) -> None:
         root = pathlib.Path(__file__).resolve().parent.parent
-        bridge_src = root / "bridges" / "deobfuscator-master-bridge" / "src"
+        bridge_src = root / "bridge"
         asm_root = pathlib.Path(r"C:\Users\13366\.m2\repository\org\ow2\asm")
         asm_jars = [
             asm_root / "asm" / "9.10.1" / "asm-9.10.1.jar",

@@ -5,20 +5,11 @@ import sys
 import unittest
 
 
-def bootstrap_paths(root: pathlib.Path) -> None:
-    pkgs_dir = root / "packages"
-    if pkgs_dir.is_dir():
-        for pkg in sorted(pkgs_dir.iterdir()):
-            src = pkg / "src"
-            if src.is_dir():
-                text = str(src)
-                if text not in sys.path:
-                    sys.path.insert(0, text)
-
-
 def main(argv: list[str] | None = None) -> int:
     root = pathlib.Path(__file__).resolve().parent.parent
-    bootstrap_paths(root)
+    src_dir = str(root / "src")
+    if src_dir not in sys.path:
+        sys.path.insert(0, src_dir)
     args = list(sys.argv[1:] if argv is None else argv)
     tests_dir = root / "tests"
     loader = unittest.TestLoader()

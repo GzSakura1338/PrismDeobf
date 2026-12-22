@@ -3,12 +3,12 @@ from __future__ import annotations
 import struct
 import unittest
 
-from prism_api import FunctionUnit, HostMode, JniBinding, MemProt
-from prism_arch import X86_64ArchSpec
-from prism_emu import EmuContextImpl
-from prism_host import JarMetadataIndex, JniHostAbi, jni_function_names, parse_jvm_signature
-from prism_os import Win64PeOsEnv
-from prism_sdk import ClassSpec, assemble_x64, build_minimal_jar
+from prismdeobf.api import FunctionUnit, HostMode, JniBinding, MemProt
+from prismdeobf.arch import X86_64ArchSpec
+from prismdeobf.runtime import EmuContextImpl
+from prismdeobf.runtime import JarMetadataIndex, JniHostAbi, jni_function_names, parse_jvm_signature
+from prismdeobf.runtime.os import Win64PeOsEnv
+from prismdeobf.fixtures import ClassSpec, assemble_x64, build_minimal_jar
 
 
 class HostJniTest(unittest.TestCase):

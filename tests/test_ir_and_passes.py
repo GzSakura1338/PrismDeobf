@@ -2,12 +2,12 @@ from __future__ import annotations
 
 import unittest
 
-from prism_analysis import AnalysisCacheImpl
-from prism_api import FunctionUnit, I1, I32, IrTransactionOptions, Return
-from prism_arch import X86_64ArchSpec
-from prism_emu import EmuContextImpl
-from prism_engine import NativeSessionImpl, RawBinaryImage
-from prism_ir import (
+from prismdeobf.analysis import AnalysisCacheImpl
+from prismdeobf.api import FunctionUnit, I1, I32, IrTransactionOptions, Return
+from prismdeobf.arch import X86_64ArchSpec
+from prismdeobf.runtime import EmuContextImpl
+from prismdeobf.engine import NativeSessionImpl, RawBinaryImage
+from prismdeobf.ir import (
     IrBuilder,
     IrConstAndKnownBitsFoldPass,
     IrHostNormalizePass,

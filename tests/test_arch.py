@@ -4,9 +4,9 @@ import unittest
 
 import pefile
 
-from prism_api import ArchKind, OperandKind
-from prism_arch import Arm64ArchSpec, LruDisasmCache, X86_64ArchSpec
-from prism_sdk import (
+from prismdeobf.api import ArchKind, OperandKind
+from prismdeobf.arch import Arm64ArchSpec, LruDisasmCache, X86_64ArchSpec
+from prismdeobf.fixtures import (
     ClassSpec,
     assemble_arm64,
     assemble_x64,

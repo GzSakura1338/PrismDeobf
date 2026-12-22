@@ -7,7 +7,7 @@ import socket
 import tempfile
 import unittest
 
-from prism_api import (
+from prismdeobf.api import (
     NetPolicyMode,
     NetRequest,
     NetResponse,
@@ -16,7 +16,7 @@ from prism_api import (
     SandboxPolicy,
     VfsMount,
 )
-from prism_sandbox import (
+from prismdeobf.sandbox import (
     HostEgressGuard,
     IsolatedWorkerRunner,
     OfflineSandboxServiceImpl,

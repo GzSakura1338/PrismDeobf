@@ -4,10 +4,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from prism_api import ContextKey, PassMetadata, PassResult, PipelinePhase, PluginDescriptor
-from prism_arch import X86_64ArchSpec
-from prism_emu import EmuContextImpl
-from prism_engine import (
+from prismdeobf.api import ContextKey, PassMetadata, PassResult, PipelinePhase, PluginDescriptor
+from prismdeobf.arch import X86_64ArchSpec
+from prismdeobf.runtime import EmuContextImpl
+from prismdeobf.engine import (
     NativeSessionImpl,
     PeBinaryImage,
     PipelineConfig,
@@ -17,8 +17,8 @@ from prism_engine import (
     VersionRangeError,
     version_satisfies,
 )
-from prism_engine.pipeline import PassInvocation
-from prism_sdk import assemble_x64, build_minimal_pe64
+from prismdeobf.engine.pipeline import PassInvocation
+from prismdeobf.fixtures import assemble_x64, build_minimal_pe64
 
 
 class _DummyAnalysis:
@@ -110,7 +110,7 @@ class EnginePipelineTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             pdir = Path(td)
             (pdir / "hello_plugin.py").write_text(
-                "from prism_api import PluginDescriptor\n"
+                "from prismdeobf.api import PluginDescriptor\n"
                 "class HelloPlugin:\n"
                 "    def descriptor(self): return PluginDescriptor('demo.hello', '1.0', '>=1.0,<2.0', 'ok')\n"
                 "    def register(self, r): pass\n",

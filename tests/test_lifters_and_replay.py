@@ -2,22 +2,22 @@ from __future__ import annotations
 
 import unittest
 
-from prism_analysis import AnalysisCacheImpl
-from prism_api import FunctionUnit, MemProt, NativeTag, PhiNode
-from prism_api.lifter import LiftOutcome
-from prism_arch import X86_64ArchSpec
-from prism_emu import EmuContextImpl
-from prism_engine import NativeSessionImpl, RawBinaryImage
-from prism_ir import IrConstAndKnownBitsFoldPass, IrInterpreter, IrPeepholePass, IrTransactionManagerImpl
-from prism_lifters import (
+from prismdeobf.analysis import AnalysisCacheImpl
+from prismdeobf.api import FunctionUnit, MemProt, NativeTag, PhiNode
+from prismdeobf.api.spi import LiftOutcome
+from prismdeobf.arch import X86_64ArchSpec
+from prismdeobf.runtime import EmuContextImpl
+from prismdeobf.engine import NativeSessionImpl, RawBinaryImage
+from prismdeobf.ir import IrConstAndKnownBitsFoldPass, IrInterpreter, IrPeepholePass, IrTransactionManagerImpl
+from prismdeobf.lifters import (
     AdaptiveLifterRouter,
     ConcolicDeriveLifter,
     RegWebUnrollLifter,
     SsaSymLifter,
     StackFrameJValueLifter,
 )
-from prism_os import Win64PeOsEnv
-from prism_sdk import assemble_x64
+from prismdeobf.runtime.os import Win64PeOsEnv
+from prismdeobf.fixtures import assemble_x64
 
 
 class LiftersAndReplayTest(unittest.TestCase):

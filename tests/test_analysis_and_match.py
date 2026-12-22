@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import unittest
 
-from prism_analysis import (
+from prismdeobf.analysis import (
     AnalysisCacheImpl,
     ConcolicEngine,
     IrMatch,
@@ -12,11 +12,11 @@ from prism_analysis import (
     ReverseSlicer,
     eval_sym,
 )
-from prism_api import AnalysisKey, ConstValue, ExecBudget, FunctionUnit, I32, MemProt, ParamValue, PureOp, IrFunction
-from prism_arch import X86_64ArchSpec
-from prism_emu import EmuContextImpl
-from prism_os import Win64PeOsEnv
-from prism_sdk import assemble_x64
+from prismdeobf.api import AnalysisKey, ConstValue, ExecBudget, FunctionUnit, I32, MemProt, ParamValue, PureOp, IrFunction
+from prismdeobf.arch import X86_64ArchSpec
+from prismdeobf.runtime import EmuContextImpl
+from prismdeobf.runtime.os import Win64PeOsEnv
+from prismdeobf.fixtures import assemble_x64
 
 
 class AnalysisAndMatchTest(unittest.TestCase):
