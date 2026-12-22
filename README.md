@@ -10,7 +10,7 @@
 ![Schema](https://img.shields.io/badge/Schema-prism.lift.v1-8B5CF6)
 ![Tests](https://img.shields.io/badge/Tests-61%20passing-3DA639)
 
-[离线沙盒设计](docs/内置离线沙盒环境设计文档.md) · [多平台适配设计](docs/Windows-x86与Linux-ARM64多平台适配设计文档.md) · [示例插件](examples/demo-plugin/plugin.py)
+[示例插件](examples/demo-plugin/plugin.py)
 
 <br>
 
@@ -90,6 +90,6 @@ pipeline:
 
 生成 `out/lift_bundle.jsonl` 后，可用 `bridge/io/prismdeobf/bridge/DeobfuscatorMasterBridgeCli --bundle out/lift_bundle.jsonl --out-classes out_classes --verify-exec` 完成 `java -Xverify:all` 字节码校验与实跑对照。外部插件通过 `PluginRegistry`（目录或 `prismdeobf.plugins` entry point）零 Fork 注册，示例见 [plugin.py](examples/demo-plugin/plugin.py)。
 
-## 安全与文档
+## 安全说明
 
-所有目标原生二进制仅在 Unicorn 软件 CPU 与隔离地址空间中模拟，绝不在宿主机直接加载执行；伴随 JAR 仅静态读取 `.class` 常量池与结构头，不触发类加载或 `<clinit>`；默认启用离线外呼守卫且不在宿主机使用 Docker。详细设计见 [内置离线沙盒环境设计文档.md](docs/内置离线沙盒环境设计文档.md) 与 [Windows-x86与Linux-ARM64多平台适配设计文档.md](docs/Windows-x86与Linux-ARM64多平台适配设计文档.md)。
+所有目标原生二进制仅在 Unicorn 软件 CPU 与隔离地址空间中模拟，绝不在宿主机直接加载执行；伴随 JAR 仅静态读取 `.class` 常量池与结构头，不触发类加载或 `<clinit>`；默认启用离线外呼守卫且不在宿主机使用 Docker。
