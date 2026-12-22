@@ -11,6 +11,7 @@ from prismdeobf.api.model import FunctionUnit, JniBinding
 from prismdeobf.api.sandbox import NetRequest, SandboxService
 
 from .jar_meta import JarMetadataIndex
+from .mini_jvm import D as _MiniD, F as _MiniF, JArr as _MiniJArr, JObj as _MiniJObj, JavaThrow as _MiniJavaThrow, L as _MiniL, MiniJvm
 
 MASK64 = (1 << 64) - 1
 MASK32 = 0xFFFFFFFF
@@ -187,9 +188,11 @@ class JniHostAbi:
         self,
         jar_index: Optional[JarMetadataIndex] = None,
         sandbox: Optional[SandboxService] = None,
+        mini_jvm: Optional[MiniJvm] = None,
     ) -> None:
         self._jar_index = jar_index
         self.sandbox = sandbox
+        self._mini_jvm = mini_jvm
         self._mode = HostMode.CONCRETE
         self._arch_kind = ArchKind.X86_64
         self._ptr_size = 8
@@ -307,6 +310,51 @@ class JniHostAbi:
 
     def detach_site_controller(self) -> None:
         self._site_controller = None
+
+    def attach_mini_jvm(self, vm: MiniJvm) -> None:
+        self._mini_jvm = vm
+
+    def detach_mini_jvm(self) -> None:
+        self._mini_jvm = None
+
+    def _to_mini_jvm_value(self, val: object, desc: Optional[str] = None) -> object:
+        if desc == "J" and isinstance(val, int):
+            return _MiniL(val)
+        if desc == "F" and isinstance(val, (int, float)):
+            return _MiniF(float(val))
+        if desc == "D" and isinstance(val, (int, float)):
+            return _MiniD(float(val))
+        if isinstance(val, _JObj):
+            if val.cls == "java/lang/String" and isinstance(val.value, str):
+                return val.value
+            if val.cls.startswith("[") and isinstance(val.value, list):
+                elem_t = val.cls[1] if len(val.cls) == 2 else "L"
+                arr = _MiniJArr(elem_t, len(val.value))
+                arr.data = [self._to_mini_jvm_value(x) for x in val.value]
+                return arr
+            mobj = _MiniJObj(val.cls)
+            for (fname, _fsig), fval in val.fields.items():
+                mobj.fields[fname] = self._to_mini_jvm_value(fval)
+            return mobj
+        return val
+
+    def _from_mini_jvm_value(self, val: object, ret_type: str) -> object:
+        if ret_type == "Void" or val is None:
+            return None
+        if isinstance(val, _MiniJArr):
+            return _JObj(f"[{val.et}", [self._from_mini_jvm_value(x, "Object") for x in val.data])
+        if isinstance(val, _MiniJObj):
+            if val.cls == "java/lang/String" and isinstance(val.fields.get("value"), str):
+                return _JObj("java/lang/String", val.fields["value"])
+            obj = _JObj(val.cls, val.fields.get("name") or val.fields.get("detailMessage"))
+            for fname, fval in val.fields.items():
+                obj.fields[(fname, "")] = self._from_mini_jvm_value(fval, "Object")
+            return obj
+        if isinstance(val, (_MiniL, int)) and not isinstance(val, bool):
+            return int(val)
+        if isinstance(val, (_MiniF, _MiniD, float)):
+            return float(val)
+        return val
 
     def set_pending_exception(self, exc: Optional[str]) -> None:
         self._pending_exception = exc
@@ -963,6 +1011,25 @@ class JniHostAbi:
                     stub = self._java_stubs.get(key)
                     if stub is not None:
                         result = stub(call_args)
+                    elif self._mini_jvm is not None and self._mini_jvm.has_method(mid_obj.cls, mid_obj.name, mid_obj.sig):
+                        params_sig, _ret_desc = parse_jvm_signature(mid_obj.sig)
+                        conv_args = [
+                            self._to_mini_jvm_value(arg, params_sig[i] if i < len(params_sig) else None)
+                            for i, arg in enumerate(call_args)
+                        ]
+                        recv_raw = None if is_static else self._h2o.get(args.u64(1))
+                        recv_vm = None if is_static else self._to_mini_jvm_value(recv_raw)
+                        try:
+                            raw_res = self._mini_jvm.invoke(mid_obj.cls, mid_obj.name, mid_obj.sig, conv_args, recv=recv_vm)
+                        except _MiniJavaThrow as jt:
+                            self._pending_exception = f"{jt.cls}: {jt.message}"
+                            self._record("mini_jvm_throw", tgt, tuple(call_args), self._pending_exception)
+                            return 0
+                        if not is_static and isinstance(recv_raw, _JObj) and isinstance(recv_vm, _MiniJObj):
+                            for fname, fval in recv_vm.fields.items():
+                                matched_key = next((k for k in recv_raw.fields if k[0] == fname), (fname, ""))
+                                recv_raw.fields[matched_key] = self._from_mini_jvm_value(fval, "Object")
+                        result = self._from_mini_jvm_value(raw_res, ret_type)
                     elif self.default_object_placeholders:
                         if mid_obj.name == "loadClass" and call_args and isinstance(call_args[0], _JObj) and isinstance(call_args[0].value, str):
                             return self._find_class_handle(call_args[0].value.replace(".", "/"))

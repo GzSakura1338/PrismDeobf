@@ -37,6 +37,7 @@ from prismdeobf.ir import IrTransactionManagerImpl, make_ir_pass_factories
 from prismdeobf.lifters import AdaptiveLifterRouter, ConcolicDeriveLifter, RegWebUnrollLifter, SsaSymLifter, StackFrameJValueLifter
 from prismdeobf.runtime.os import LinuxArm64OsEnv, LinuxX64OsEnv, Win32PeOsEnv, Win64PeOsEnv
 from prismdeobf.sandbox import HostEgressGuard, OfflineSandboxServiceImpl, ResourceLimiter, SandboxContainmentGate, make_persona
+from prismdeobf.sekai import SekaiVmpPlugin
 from prismdeobf.tmd import TmdNativeObfPlugin
 
 
@@ -71,6 +72,7 @@ def build_default_registry(plugin_dirs: Sequence[Path | str] = ()) -> PluginRegi
     reg = PluginRegistry()
     reg.register_plugin(_CoreBuiltinsPlugin())
     reg.register_plugin(TmdNativeObfPlugin())
+    reg.register_plugin(SekaiVmpPlugin())
     reg.load_entry_points()
     for pdir in plugin_dirs:
         reg.load_from_directory(pdir)
