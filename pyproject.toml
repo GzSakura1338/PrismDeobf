@@ -1,0 +1,24 @@
+[project]
+name = "prismdeobf"
+version = "1.0.0"
+description = "可扩展 Native 层反混淆、模拟与字节码提升基座"
+requires-python = ">=3.11"
+readme = "README.md"
+
+[tool.prismdeobf]
+schema_version = "prism.lift.v1"
+packages = [
+    "packages/prism-api/src",
+    "packages/prism-arch/src",
+    "packages/prism-emu/src",
+    "packages/prism-os/src",
+    "packages/prism-host/src",
+    "packages/prism-engine/src",
+    "packages/prism-analysis/src",
+    "packages/prism-ir/src",
+    "packages/prism-lifters/src",
+    "packages/prism-emitters/src",
+    "packages/prism-cli/src",
+    "packages/prism-sdk/src",
+    "packages/prism-sandbox/src",
+]

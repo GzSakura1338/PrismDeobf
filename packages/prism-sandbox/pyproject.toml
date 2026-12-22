@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "prism-sandbox"
+version = "1.0.0"
+description = "PrismDeobf 内置不联网离线沙盒环境（虚拟网络/VFS/注册表/时钟/外呼守卫/隔离运行器）"
+requires-python = ">=3.11"
+dependencies = ["prism-api>=1.0,<2.0"]
+
+[tool.setuptools.packages.find]
+where = ["src"]

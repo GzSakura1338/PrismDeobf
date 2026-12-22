@@ -1,0 +1,142 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="820" height="264" viewBox="0 0 820 264" role="img" aria-label="PrismDeobf 将 PE32、PE64、ELF64 目标送入 Unicorn 与离线沙盒核心，经 SSA IR 提升与黄金 Trace 重放校验后输出 prism.lift.v1 与字节码">
+  <style>
+    text { font-family: Verdana, Geneva, "Microsoft YaHei", "PingFang SC", "DejaVu Sans", sans-serif; }
+    .bar { fill: #FFFFFF; font-size: 12px; font-weight: bold; }
+    .head { fill: #000000; font-size: 12px; font-weight: bold; }
+    .body { fill: #000000; font-size: 11px; }
+    .tag { fill: #333399; font-size: 11px; font-weight: bold; }
+    .status { fill: #000000; font-size: 12px; }
+    .flow { fill: none; stroke: #8888FF; stroke-width: 3; stroke-dasharray: 6 4; animation: dash 1s linear infinite; }
+    .loop { animation-duration: 10s; animation-iteration-count: infinite; animation-timing-function: linear; }
+    .pulse { animation: pulse 2s ease-in-out infinite; }
+
+    .pkt-in { animation-name: pktIn; }
+    .pkt-out { animation-name: pktOut; }
+    .focus-in { animation-name: focusIn; }
+    .focus-mid { animation-name: focusMid; }
+    .focus-out { animation-name: focusOut; }
+    .gate-fill { animation-name: gateFill; transform-box: fill-box; transform-origin: left center; }
+    .pass-on { animation-name: passOn; }
+    .pass-off { animation-name: passOff; }
+    .s1 { animation-name: s1; } .s2 { animation-name: s2; } .s3 { animation-name: s3; } .s4 { animation-name: s4; }
+
+    @keyframes dash { to { stroke-dashoffset: -20; } }
+    @keyframes pulse { 50% { opacity: 0.72; } }
+    @keyframes pktIn { 0%, 4% { transform: translateX(0); opacity: 0; } 6% { opacity: 1; } 22% { transform: translateX(95px); opacity: 1; } 24%, 100% { transform: translateX(95px); opacity: 0; } }
+    @keyframes pktOut { 0%, 54% { transform: translateX(0); opacity: 0; } 56% { opacity: 1; } 72% { transform: translateX(95px); opacity: 1; } 74%, 100% { transform: translateX(95px); opacity: 0; } }
+    @keyframes focusIn { 0%, 2% { opacity: 0; } 4%, 22% { opacity: 1; } 24%, 100% { opacity: 0; } }
+    @keyframes focusMid { 0%, 23% { opacity: 0; } 25%, 54% { opacity: 1; } 56%, 100% { opacity: 0; } }
+    @keyframes focusOut { 0%, 71% { opacity: 0; } 73%, 95% { opacity: 1; } 97%, 100% { opacity: 0; } }
+    @keyframes gateFill { 0%, 45% { transform: scaleX(0); } 72%, 94% { transform: scaleX(1); } 98%, 100% { transform: scaleX(0); } }
+    @keyframes passOn { 0%, 71% { opacity: 0; } 73%, 95% { opacity: 1; } 97%, 100% { opacity: 0; } }
+    @keyframes passOff { 0%, 71% { opacity: 1; } 73%, 95% { opacity: 0; } 97%, 100% { opacity: 1; } }
+    @keyframes s1 { 0%, 1% { opacity: 0; } 3%, 23% { opacity: 1; } 25%, 100% { opacity: 0; } }
+    @keyframes s2 { 0%, 24% { opacity: 0; } 26%, 49% { opacity: 1; } 51%, 100% { opacity: 0; } }
+    @keyframes s3 { 0%, 50% { opacity: 0; } 52%, 73% { opacity: 1; } 75%, 100% { opacity: 0; } }
+    @keyframes s4 { 0%, 74% { opacity: 0; } 76%, 98% { opacity: 1; } 100% { opacity: 0; } }
+
+    @media (prefers-reduced-motion: reduce) {
+      .loop, .flow, .pulse { animation: none; }
+      .pkt-in, .pkt-out, .focus-in, .focus-mid, .focus-out, .pass-off, .s1, .s2, .s3 { opacity: 0; }
+      .gate-fill { transform: scaleX(1); }
+      .pass-on, .s4 { opacity: 1; }
+    }
+  </style>
+
+  <defs>
+    <pattern id="bumps" width="4" height="4" patternUnits="userSpaceOnUse">
+      <rect width="1" height="1" fill="#DDDDFF"/>
+      <rect x="1" y="1" width="1" height="1" fill="#5555BB"/>
+      <rect x="2" y="2" width="1" height="1" fill="#DDDDFF"/>
+      <rect x="3" y="3" width="1" height="1" fill="#5555BB"/>
+    </pattern>
+    <pattern id="chunks" x="668" y="0" width="8" height="264" patternUnits="userSpaceOnUse">
+      <rect width="6" height="264" fill="#33AA33"/>
+    </pattern>
+    <marker id="arrow" viewBox="0 0 10 8" refX="10" refY="4" markerWidth="12" markerHeight="10" markerUnits="userSpaceOnUse" orient="auto">
+      <path d="M0,0 L10,4 L0,8 Z" fill="#8888FF"/>
+    </marker>
+  </defs>
+
+  <rect x="2" y="2" width="816" height="260" fill="#FFFFFF" stroke="#8888FF" stroke-width="4"/>
+
+  <rect x="2" y="2" width="816" height="38" fill="#8888FF"/>
+  <text x="14" y="29" fill="#FFFFFF" font-size="20" font-weight="bold">PrismDeobf</text>
+  <rect x="148" y="12" width="580" height="18" fill="url(#bumps)"/>
+  <g stroke="#333399" fill="#CCCCFF">
+    <rect x="738.5" y="11.5" width="20" height="18"/>
+    <rect x="762.5" y="11.5" width="20" height="18"/>
+    <rect x="786.5" y="11.5" width="20" height="18"/>
+  </g>
+  <g stroke="#FFFFFF">
+    <path d="M739.5 28.5 V12.5 H757.5 M763.5 28.5 V12.5 H781.5 M787.5 28.5 V12.5 H805.5" fill="none"/>
+  </g>
+  <g stroke="#000000" stroke-width="1.5" fill="none">
+    <path d="M743 24.5 H754"/>
+    <rect x="767.5" y="15.5" width="11" height="9"/>
+    <path d="M792 16 L801 25 M801 16 L792 25"/>
+  </g>
+
+  <rect x="10.5" y="50.5" width="799" height="22" fill="#8888FF" stroke="#333333"/>
+  <text class="bar" x="18" y="66">Native Deobfuscation &amp; Lifting Pipeline</text>
+
+  <text class="tag" x="267.5" y="132" text-anchor="middle">Magic Detect</text>
+  <text class="tag" x="552.5" y="132" text-anchor="middle">prism.lift.v1</text>
+  <line class="flow" x1="220" y1="146" x2="315" y2="146" marker-end="url(#arrow)"/>
+  <line class="flow" x1="505" y1="146" x2="600" y2="146" marker-end="url(#arrow)"/>
+
+  <g stroke="#000000">
+    <rect class="loop pkt-in" x="214" y="142" width="12" height="8" fill="#0000CC"/>
+    <rect class="loop pkt-out" x="499" y="142" width="12" height="8" fill="#009900"/>
+  </g>
+
+  <rect class="loop focus-in" x="25.5" y="87.5" width="200" height="100" fill="none" stroke="#0000CC" stroke-dasharray="2 2"/>
+  <rect x="30.5" y="92.5" width="190" height="22" fill="#8888FF" stroke="#333333"/>
+  <rect x="30.5" y="114.5" width="190" height="68" fill="#E8E8E8" stroke="#333333"/>
+  <text class="bar" x="38" y="108">Native Target</text>
+  <rect x="40.5" y="122.5" width="170" height="50" fill="#CCCCFF" stroke="#333333"/>
+  <text class="head" x="125.5" y="143" text-anchor="middle">PE32 · PE64 · ELF64</text>
+  <text class="body" x="125.5" y="161" text-anchor="middle">x86 / x64 / ARM64 + JAR</text>
+
+  <rect class="loop focus-mid" x="310.5" y="87.5" width="200" height="100" fill="none" stroke="#0000CC" stroke-dasharray="2 2"/>
+  <rect x="315.5" y="92.5" width="190" height="22" fill="#8888FF" stroke="#333333"/>
+  <rect x="315.5" y="114.5" width="190" height="68" fill="#E8E8E8" stroke="#333333"/>
+  <text class="bar" x="323" y="108">PrismDeobf Core</text>
+  <rect x="325.5" y="122.5" width="170" height="50" fill="#CCCCFF" stroke="#333333"/>
+  <text class="head" x="410.5" y="143" text-anchor="middle">Unicorn + Sandbox</text>
+  <text class="body" x="410.5" y="161" text-anchor="middle">SSA Lift IR · 13 packages</text>
+  <g class="pulse">
+    <rect x="318" y="192" width="185" height="20" fill="#CC0000"/>
+    <text x="410.5" y="206" fill="#FFFFFF" font-size="10.5" font-weight="bold" text-anchor="middle">OFFLINE STRICT · ZERO EGRESS</text>
+  </g>
+
+  <rect class="loop focus-out" x="595.5" y="87.5" width="200" height="100" fill="none" stroke="#009900" stroke-dasharray="2 2"/>
+  <rect x="600.5" y="92.5" width="190" height="22" fill="#8888FF" stroke="#333333"/>
+  <rect x="600.5" y="114.5" width="190" height="68" fill="#E8E8E8" stroke="#333333"/>
+  <text class="bar" x="608" y="108">Verified Output</text>
+  <rect x="610.5" y="122.5" width="170" height="50" fill="#CCCCFF" stroke="#333333"/>
+  <text class="head" x="695.5" y="143" text-anchor="middle">JVM ASM Bridge</text>
+  <text class="body" x="695.5" y="161" text-anchor="middle">Unpacked · IDA · Pseudo-C</text>
+
+  <text class="body" x="600" y="206">Replay Gate</text>
+  <rect x="666" y="194" width="124" height="14" fill="#FFFFFF"/>
+  <rect class="loop gate-fill" x="668" y="196" width="120" height="10" fill="url(#chunks)"/>
+  <path d="M666.5 207.5 V194.5 H789.5" fill="none" stroke="#333399"/>
+  <path d="M666.5 207.5 H789.5 V194.5" fill="none" stroke="#CCCCFF"/>
+
+  <rect x="10" y="226" width="630" height="26" fill="#EEEEEE"/>
+  <path d="M10.5 251.5 V226.5 H639.5" fill="none" stroke="#808080"/>
+  <path d="M10.5 251.5 H639.5 V226.5" fill="none" stroke="#D8D8D8"/>
+  <rect class="loop pass-off" x="18.5" y="234.5" width="10" height="10" fill="#8888FF" stroke="#333333"/>
+  <rect class="loop pass-on" x="18.5" y="234.5" width="10" height="10" fill="#33CC33" stroke="#333333"/>
+  <text class="status loop s1" x="36" y="244">1. 在离线沙盒与 Unicorn 中脱壳并拦截所有外呼与越界文件访问</text>
+  <text class="status loop s2" x="36" y="244">2. 构建 CFG / Concolic 轨迹，经三架构提升器生成 SSA Lift IR 并优化</text>
+  <text class="status loop s3" x="36" y="244">3. 用黄金 Trace 双向重放校验 Unicorn 与 IR 返回值及宿主副作用</text>
+  <text class="status loop s4" x="36" y="244">4. 输出 prism.lift.v1，经 ASM 桥接器通过 java -Xverify:all 校验</text>
+
+  <rect x="646" y="226" width="164" height="26" fill="#EEEEEE"/>
+  <path d="M646.5 251.5 V226.5 H809.5" fill="none" stroke="#808080"/>
+  <path d="M646.5 251.5 H809.5 V226.5" fill="none" stroke="#D8D8D8"/>
+  <text class="body loop pass-off" x="656" y="243">Tests: 47 running</text>
+  <text class="body loop pass-on" x="656" y="243">Gate: PASS (-Xverify)</text>
+</svg>

@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "prism-arch"
+version = "1.0.0"
+description = "PrismDeobf 多架构规范化寄存器切片、条件码与 LRU 反汇编缓存"
+requires-python = ">=3.11"
+dependencies = ["prism-api>=1.0,<2.0", "capstone>=5.0"]
+
+[tool.setuptools.packages.find]
+where = ["src"]

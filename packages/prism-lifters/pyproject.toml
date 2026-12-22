@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "prism-lifters"
+version = "1.0.0"
+description = "PrismDeobf 四套内置原生提升策略与自适应回退路由器"
+requires-python = ">=3.11"
+dependencies = [
+    "prism-api>=1.0,<2.0",
+    "prism-analysis>=1.0,<2.0",
+    "prism-ir>=1.0,<2.0",
+    "prism-host>=1.0,<2.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]

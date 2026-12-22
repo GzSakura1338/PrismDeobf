@@ -1,0 +1,8 @@
+[project]
+name = "prism-plugin-demo"
+version = "0.1.0"
+description = "PrismDeobf 零 Fork 独立插件示例"
+dependencies = ["prism-api>=1.0,<2.0"]
+
+[project.entry-points."prismdeobf.plugins"]
+demo = "plugin:DemoProtectorPlugin"

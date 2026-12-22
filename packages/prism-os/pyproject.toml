@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "prism-os"
+version = "1.0.0"
+description = "PrismDeobf 可插拔 OS 环境（win64-pe SEH/VEH 与 linux-x64）"
+requires-python = ">=3.11"
+dependencies = ["prism-api>=1.0,<2.0", "pefile>=2023.2.7"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
