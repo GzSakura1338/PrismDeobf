@@ -11,6 +11,8 @@ from prismdeobf.api.model import BinaryImage
 from prismdeobf.api.spi import ApiHandler
 from prismdeobf.api.sandbox import SandboxService
 
+from .common import CrtMemoryMixin, PosixSyscallMixin, align_up as _align_up
+
 PAGE = 0x1000
 MASK64 = (1 << 64) - 1
 
@@ -33,10 +35,6 @@ R_AARCH64_RELATIVE = 1027
 AT_FDCWD = -100
 
 
-def _align_up(val: int, align: int = PAGE) -> int:
-    return (val + align - 1) & ~(align - 1)
-
-
 def _encode_arm64_svc_stub(stub_id: int) -> bytes:
     lo = stub_id & 0xFFFF
     hi = (stub_id >> 16) & 0xFFFF
@@ -47,9 +45,19 @@ def _encode_arm64_svc_stub(stub_id: int) -> bytes:
     return struct.pack("<IIII", movz_x8, movk_x8, svc_0, ret)
 
 
-class LinuxArm64OsEnv:
+class LinuxArm64OsEnv(CrtMemoryMixin, PosixSyscallMixin):
     env_id = "linux-arm64"
     supported_arches = frozenset({ArchKind.ARM64})
+    _crt_is_64 = True
+    _mmap_label = "mmap_arm64"
+
+    def _crt_alloc(self, emu: EmuContext, size: int, *, zero: bool) -> int:
+        total = max(size, 1)
+        addr = self._brk_ptr
+        self._brk_ptr += (total + 15) & ~15
+        if zero:
+            emu.memory.write(addr, b"\x00" * total)
+        return addr
 
     def __init__(self, *, sandbox: Optional[SandboxService] = None) -> None:
         self.sandbox = sandbox
@@ -124,27 +132,6 @@ class LinuxArm64OsEnv:
         self.register_api_handler("libc.so", "memcpy", self._api_memcpy)
         self.register_api_handler("libc.so", "memset", self._api_memset)
         self.register_api_handler("libc.so", "strlen", self._api_strlen)
-
-    def _api_malloc(self, _emu: EmuContext, args: AbiArgs) -> int:
-        size = max(args.u64(0), 1)
-        addr = self._brk_ptr
-        self._brk_ptr += (size + 15) & ~15
-        return addr
-
-    def _api_memcpy(self, emu: EmuContext, args: AbiArgs) -> int:
-        dst, src, size = args.u64(0), args.u64(1), args.u64(2)
-        if size > 0:
-            emu.memory.write(dst, emu.memory.read(src, size))
-        return dst
-
-    def _api_memset(self, emu: EmuContext, args: AbiArgs) -> int:
-        dst, val, size = args.u64(0), args.u32(1) & 0xFF, args.u64(2)
-        if size > 0:
-            emu.memory.write(dst, bytes((val,)) * size)
-        return dst
-
-    def _api_strlen(self, emu: EmuContext, args: AbiArgs) -> int:
-        return len(emu.memory.read_cstr(args.u64(0)).encode("utf-8"))
 
     def _sys_openat(self, emu: EmuContext, args: AbiArgs) -> int:
         if self.sandbox is None:
@@ -309,31 +296,6 @@ class LinuxArm64OsEnv:
             emu.memory.write(buf, data)
         return len(data)
 
-    def _sys_brk(self, _emu: EmuContext, args: AbiArgs) -> int:
-        req = args.u64(0)
-        if req > self._brk_ptr:
-            self._brk_ptr = _align_up(req)
-        return self._brk_ptr
-
-    def _sys_mmap(self, emu: EmuContext, args: AbiArgs) -> int:
-        addr, size, prot = args.u64(0), _align_up(max(args.u64(1), 1)), args.u32(2)
-        mprot = MemProt.NONE
-        if prot & 1:
-            mprot |= MemProt.READ
-        if prot & 2:
-            mprot |= MemProt.WRITE
-        if prot & 4:
-            mprot |= MemProt.EXEC
-        if addr == 0:
-            addr = self._mmap_ptr
-            self._mmap_ptr += size
-        emu.memory.map(addr, size, mprot or MemProt.RW, label="mmap_arm64")
-        return addr
-
-    def _sys_mprotect(self, emu: EmuContext, args: AbiArgs) -> int:
-        emu.memory.protect(args.u64(0), max(args.u64(1), 1), MemProt.RWX if (args.u32(2) & 4) else MemProt.RW)
-        return 0
-
     def _sys_getrandom(self, emu: EmuContext, args: AbiArgs) -> int:
         buf = args.u64(0)
         count = args.u64(1)
@@ -341,10 +303,6 @@ class LinuxArm64OsEnv:
             raw = bytes(self._rng.getrandbits(8) for _ in range(count))
             emu.memory.write(buf, raw)
         return count
-
-    def _sys_exit_group(self, emu: EmuContext, args: AbiArgs) -> int:
-        emu.request_stop(StopReason.RETURNED, f"exit_group({args.i32(0)})")
-        return 0
 
     def _alloc_ext_stub(self, emu: EmuContext, mod: str, sym: str) -> int:
         key = (mod.lower(), sym)

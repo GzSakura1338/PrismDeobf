@@ -8,7 +8,7 @@
 ![Arch](https://img.shields.io/badge/Arch-x86%20%7C%20x64%20%7C%20ARM64-2D9CDB)
 ![Sandbox](https://img.shields.io/badge/Sandbox-Offline%20Strict-CC0000)
 ![Schema](https://img.shields.io/badge/Schema-prism.lift.v1-8B5CF6)
-![Tests](https://img.shields.io/badge/Tests-61%20passing-3DA639)
+![Tests](https://img.shields.io/badge/Tests-85%20passing-3DA639)
 
 [示例插件](examples/demo-plugin/plugin.py)
 
@@ -22,14 +22,14 @@ PrismDeobf 是面向 **Native 层**的微内核反混淆基座，与专注 Java 
 
 ## 运行
 
-需要 **Python 3.11+** 与 `unicorn`、`capstone`、`keystone-engine`、`pefile`、`PyYAML`（ELF64 解析为纯 Python 实现，无需 `lief`）；Java/ASM 桥接校验可选 JDK + OW2 ASM 9.10.1。Windows 下请使用真实 Python 解释器而非 `WindowsApps\python.exe`：
+需要 **Python 3.11+** 与 `unicorn`、`capstone`、`pefile`（ELF64 解析为纯 Python 实现，无需 `lief`）；YAML 配置与测试夹具汇编支持为可选依赖（`pip install -e ".[yaml,dev]"`，包含 `PyYAML` 与 `keystone-engine`）；Java/ASM 桥接校验可选 JDK + OW2 ASM（可通过 `PRISM_ASM_DIR` 或 `GRADLE_USER_HOME` 指定）：
 
 ```powershell
-# 运行全部 16 个测试模块（61 项测试）
-& 'C:\Users\13366\AppData\Local\Python\bin\python.exe' scripts\run_tests.py
+# 运行全部 19 个测试模块
+python scripts\run_tests.py
 
 # 运行性能与内存基准
-& 'C:\Users\13366\AppData\Local\Python\bin\python.exe' scripts\bench.py
+python scripts\bench.py
 
 # 以单包模式直接启动 CLI（可先 pip install -e .）
 $env:PYTHONPATH='src'; python -m prismdeobf plugins --plugins-dir examples\demo-plugin
@@ -50,14 +50,15 @@ src/prismdeobf/
   analysis/   CFG/支配树、KnownBits 域、逆向切片与 concolic 引擎
   ir/         SSA IR 构建、校验、单克隆事务与优化 Pass
   lifters/    stackframe / ssa-sym / regweb / concolic 提升与自适应路由
-  tmd/        Themida 脱壳、不透明谓词折叠、干净 PE 重建、JNI 驱动与 jvalue 提升器
-  emitters/   prism.lift.v1、脱壳镜像、IDA 同步脚本、伪 C 与重放门禁
-  cli/        YAML/DSL 流水线与命令行入口
-  fixtures/   测试用 PE/ELF/JAR 与汇编构造工具
-bridge/       Deobfuscator-master Java/ASM 字节码发射与 -Xverify:all 校验器
+  tmd/        Themida 脱壳、不透明谓词折叠、干净 PE 重建、JNI 驱动与 native_obf 三段提升流水线（sym/normalize/stackify）
+  sekai/      Sekai VMP 反虚拟化、符号去平坦化、Java IR 提取、JVM 提升与 JAR 合回插件
+  emitters/   prism.lift.v1、脱壳镜像、Java Bridge 缓存编译包装器、IDA 同步脚本、伪 C 与重放门禁
+  cli/        JSON/YAML DSL 流水线与命令行入口
+  fixtures/   测试用 PE/ELF/JAR 与汇编构造工具（需可选 dev 依赖 keystone-engine）
+bridge/       Java/ASM 公共层次校验器（ClassHierarchy）、MiniJson、LiftEmitter 及 NativeObf/Sekai JAR 回填器
 examples/     独立示例插件 demo-plugin/plugin.py
 scripts/      run_tests.py 与 bench.py
-tests/        16 个单元与端到端测试模块
+tests/        19 个单元与端到端测试模块
 ```
 
 ## 使用

@@ -10,6 +10,7 @@ from prismdeobf.api.model import BinaryImage
 from prismdeobf.api.spi import ApiHandler
 from prismdeobf.api.sandbox import SandboxService
 
+from .common import CrtMemoryMixin
 from .sandbox_apis import WinSandboxApiBridge
 from .win32_exceptions import Win32ExceptionDispatcher
 
@@ -141,9 +142,18 @@ def _encode_win32_stub(stub_id: int, stack_cleanup: int) -> bytes:
     return head + b"\xC3"
 
 
-class Win32PeOsEnv:
+class Win32PeOsEnv(CrtMemoryMixin):
     env_id = "win32-pe"
     supported_arches = frozenset({ArchKind.X86_32})
+    _crt_is_64 = False
+
+    def _crt_alloc(self, emu: EmuContext, size: int, *, zero: bool) -> int:
+        total = max(size, 1)
+        addr = self._heap_ptr
+        self._heap_ptr += (total + 15) & ~15
+        if zero:
+            emu.memory.write(addr, b"\x00" * total)
+        return addr
 
     def __init__(self, *, sandbox: Optional[SandboxService] = None) -> None:
         self.sandbox = sandbox
@@ -226,34 +236,6 @@ class Win32PeOsEnv:
         if flags & 0x8:
             emu.memory.write(addr, b"\x00" * size)
         return addr
-
-    def _api_malloc(self, _emu: EmuContext, args: AbiArgs) -> int:
-        size = max(args.u32(0), 1)
-        addr = self._heap_ptr
-        self._heap_ptr += (size + 15) & ~15
-        return addr
-
-    def _api_calloc(self, emu: EmuContext, args: AbiArgs) -> int:
-        total = max(args.u32(0) * args.u32(1), 1)
-        addr = self._heap_ptr
-        self._heap_ptr += (total + 15) & ~15
-        emu.memory.write(addr, b"\x00" * total)
-        return addr
-
-    def _api_memcpy(self, emu: EmuContext, args: AbiArgs) -> int:
-        dst, src, size = args.u32(0), args.u32(1), args.u32(2)
-        if size > 0:
-            emu.memory.write(dst, emu.memory.read(src, size))
-        return dst
-
-    def _api_memset(self, emu: EmuContext, args: AbiArgs) -> int:
-        dst, val, size = args.u32(0), args.u32(1) & 0xFF, args.u32(2)
-        if size > 0:
-            emu.memory.write(dst, bytes((val,)) * size)
-        return dst
-
-    def _api_strlen(self, emu: EmuContext, args: AbiArgs) -> int:
-        return len(emu.memory.read_cstr(args.u32(0)).encode("utf-8"))
 
     def _api_virtual_alloc(self, emu: EmuContext, args: AbiArgs) -> int:
         req = args.u32(0)

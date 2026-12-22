@@ -1477,7 +1477,7 @@ def unflatten_method(mem: StaticMemory, vm: VmSpec, binding: dict[str, object]) 
 
     sem_blocks: list[dict[str, object]] = []
     seen_entries: dict[tuple[int, int], list[tuple[tuple, int, SymState]]] = {}
-    worklist: list[int] = []
+    worklist: collections.deque[int] = collections.deque()
     call_seq = 0
     errors: list[str] = []
     truncated = False
@@ -1962,7 +1962,7 @@ def unflatten_method(mem: StaticMemory, vm: VmSpec, binding: dict[str, object]) 
             truncated = True
             errors.append("wall_timeout")
             break
-        bid = worklist.pop(0)
+        bid = worklist.popleft()
         blk = sem_blocks[bid]
         st = blk["entry_state"].copy()  # type: ignore[union-attr]
         cur_pc = int(str(blk["pc"]), 16)

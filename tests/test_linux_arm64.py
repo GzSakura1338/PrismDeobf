@@ -20,26 +20,15 @@ from prismdeobf.fixtures import ClassSpec, assemble_arm64, build_minimal_elf64_a
 
 
 def _compile_and_verify_java_bundle(test: unittest.TestCase, bundle_path: pathlib.Path, out_root: pathlib.Path, expected_token: str) -> None:
-    root = pathlib.Path(__file__).resolve().parent.parent
-    bridge_src = root / "bridge"
-    asm_root = pathlib.Path(r"C:\Users\13366\.m2\repository\org\ow2\asm")
-    asm_jars = [
-        asm_root / "asm" / "9.10.1" / "asm-9.10.1.jar",
-        asm_root / "asm-tree" / "9.10.1" / "asm-tree-9.10.1.jar",
-        asm_root / "asm-analysis" / "9.10.1" / "asm-analysis-9.10.1.jar",
-        asm_root / "asm-commons" / "9.10.1" / "asm-commons-9.10.1.jar",
-        asm_root / "asm-util" / "9.10.1" / "asm-util-9.10.1.jar",
-    ]
-    out_bridge = out_root / "bridge_classes"
+    from prismdeobf.emitters.java_bridge import compile_bridge_classes, find_asm_jars
+
+    try:
+        asm_jars = find_asm_jars(include_commons=True)
+    except FileNotFoundError as exc:
+        test.skipTest(str(exc))
     out_gen = out_root / "gen_classes"
-    out_bridge.mkdir(exist_ok=True)
     out_gen.mkdir(exist_ok=True)
-
-    java_files = sorted(str(p) for p in bridge_src.rglob("*.java"))
-    cp = ";".join(str(j) for j in asm_jars)
-    comp = subprocess.run(["javac", "-encoding", "UTF-8", "-cp", cp, "-d", str(out_bridge), *java_files], capture_output=True, text=True)
-    test.assertEqual(comp.returncode, 0, msg=comp.stderr + comp.stdout)
-
+    out_bridge, asm_jars = compile_bridge_classes(asm_jars=asm_jars)
     run_cp = ";".join([str(out_bridge), *(str(j) for j in asm_jars)])
     exec_res = subprocess.run(
         [

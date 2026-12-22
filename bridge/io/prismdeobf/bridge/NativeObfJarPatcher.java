@@ -13,9 +13,6 @@ import org.objectweb.asm.tree.IntInsnNode;
 import org.objectweb.asm.tree.LdcInsnNode;
 import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
-import org.objectweb.asm.tree.analysis.Analyzer;
-import org.objectweb.asm.tree.analysis.BasicValue;
-import org.objectweb.asm.tree.analysis.BasicVerifier;
 
 import java.io.FileOutputStream;
 import java.io.InputStream;
@@ -35,140 +32,6 @@ import java.util.jar.JarOutputStream;
 
 public final class NativeObfJarPatcher {
     private NativeObfJarPatcher() {}
-
-    private static final class Hierarchy {
-        private final Map<String, ClassNode> classes;
-
-        Hierarchy(Map<String, ClassNode> classes) {
-            this.classes = classes;
-        }
-
-        boolean isInterface(String internalName) {
-            if (internalName == null || internalName.startsWith("[")) {
-                return false;
-            }
-            ClassNode cn = classes.get(internalName);
-            if (cn != null) {
-                return (cn.access & Opcodes.ACC_INTERFACE) != 0;
-            }
-            try {
-                Class<?> c = Class.forName(internalName.replace('/', '.'), false, null);
-                return c.isInterface();
-            } catch (Throwable ignored) {
-                return false;
-            }
-        }
-
-        private String superOf(String internalName) {
-            if ("java/lang/Object".equals(internalName)) {
-                return null;
-            }
-            if (internalName.startsWith("[")) {
-                return "java/lang/Object";
-            }
-            ClassNode cn = classes.get(internalName);
-            if (cn != null) {
-                return cn.superName;
-            }
-            try {
-                Class<?> c = Class.forName(internalName.replace('/', '.'), false, null);
-                Class<?> sup = c.getSuperclass();
-                return sup == null ? null : sup.getName().replace('.', '/');
-            } catch (Throwable ignored) {
-                return "java/lang/Object";
-            }
-        }
-
-        private List<String> interfacesOf(String internalName) {
-            if (internalName.startsWith("[")) {
-                return List.of("java/lang/Cloneable", "java/io/Serializable");
-            }
-            ClassNode cn = classes.get(internalName);
-            if (cn != null) {
-                return cn.interfaces == null ? List.of() : cn.interfaces;
-            }
-            try {
-                Class<?> c = Class.forName(internalName.replace('/', '.'), false, null);
-                List<String> out = new ArrayList<>();
-                for (Class<?> itf : c.getInterfaces()) {
-                    out.add(itf.getName().replace('.', '/'));
-                }
-                return out;
-            } catch (Throwable ignored) {
-                return List.of();
-            }
-        }
-
-        boolean isAssignableFrom(String target, String sub) {
-            if (target.equals(sub) || "java/lang/Object".equals(target)) {
-                return true;
-            }
-            if (sub.startsWith("[") && target.startsWith("[")) {
-                return sub.equals(target);
-            }
-            Set<String> seen = new HashSet<>();
-            ArrayList<String> stack = new ArrayList<>();
-            stack.add(sub);
-            while (!stack.isEmpty()) {
-                String cur = stack.remove(stack.size() - 1);
-                if (!seen.add(cur)) {
-                    continue;
-                }
-                if (target.equals(cur)) {
-                    return true;
-                }
-                String sup = superOf(cur);
-                if (sup != null) {
-                    stack.add(sup);
-                }
-                stack.addAll(interfacesOf(cur));
-            }
-            return false;
-        }
-
-        String commonSuper(String type1, String type2) {
-            if (type1.equals(type2)) {
-                return type1;
-            }
-            if ("java/lang/Object".equals(type1) || "java/lang/Object".equals(type2)) {
-                return "java/lang/Object";
-            }
-            if (isAssignableFrom(type1, type2)) {
-                return type1;
-            }
-            if (isAssignableFrom(type2, type1)) {
-                return type2;
-            }
-            if (isInterface(type1) || isInterface(type2)) {
-                return "java/lang/Object";
-            }
-            String cur = type1;
-            while (cur != null) {
-                cur = superOf(cur);
-                if (cur == null) {
-                    return "java/lang/Object";
-                }
-                if (isAssignableFrom(cur, type2)) {
-                    return cur;
-                }
-            }
-            return "java/lang/Object";
-        }
-    }
-
-    private static final class JarAwareClassWriter extends ClassWriter {
-        private final Hierarchy h;
-
-        JarAwareClassWriter(int flags, Hierarchy h) {
-            super(flags);
-            this.h = h;
-        }
-
-        @Override
-        protected String getCommonSuperClass(String type1, String type2) {
-            return h.commonSuper(type1, type2);
-        }
-    }
 
     private static boolean isRealInsn(AbstractInsnNode n) {
         int t = n.getType();
@@ -194,6 +57,9 @@ public final class NativeObfJarPatcher {
     }
 
     private static int stripLoaderHooks(ClassNode cn, String loaderClass, List<String> warnings) {
+        if (loaderClass == null || loaderClass.isEmpty()) {
+            return 0;
+        }
         int stripped = 0;
         for (MethodNode mn : cn.methods) {
             if (!"<clinit>".equals(mn.name) || !"()V".equals(mn.desc) || mn.instructions == null) {
@@ -231,7 +97,7 @@ public final class NativeObfJarPatcher {
 
     private static int calibrateMethodInvokesAndCollectPools(
             MethodNode mn,
-            Hierarchy h,
+            ClassHierarchy h,
             String hiddenClass,
             Set<String> poolFields
     ) {
@@ -271,8 +137,8 @@ public final class NativeObfJarPatcher {
         Path srcJar = null;
         Path bundlePath = null;
         Path outJar = null;
-        String loaderClass = "skidonion/vJVcE/___";
-        String hiddenClass = "skidonion/vJVcE/___/____";
+        String loaderClass = "";
+        String hiddenClass = "";
         Set<String> removeEntries = new HashSet<>();
         boolean allowRemainingNative = false;
 
@@ -336,7 +202,7 @@ public final class NativeObfJarPatcher {
             }
         }
 
-        Hierarchy hierarchy = new Hierarchy(classMap);
+        ClassHierarchy hierarchy = new ClassHierarchy(classMap);
         Set<String> touchedClasses = new LinkedHashSet<>();
         List<String> clinitWarnings = new ArrayList<>();
         int cleanedClinits = 0;
@@ -446,7 +312,7 @@ public final class NativeObfJarPatcher {
                 byte[] outBytes;
                 if (touchedClasses.contains(cn.name)) {
                     try {
-                        JarAwareClassWriter cw = new JarAwareClassWriter(ClassWriter.COMPUTE_FRAMES | ClassWriter.COMPUTE_MAXS, hierarchy);
+                        ClassHierarchy.JarAwareClassWriter cw = new ClassHierarchy.JarAwareClassWriter(ClassWriter.COMPUTE_FRAMES | ClassWriter.COMPUTE_MAXS, hierarchy);
                         cn.accept(cw);
                         outBytes = cw.toByteArray();
                     } catch (Throwable ex) {
@@ -454,17 +320,9 @@ public final class NativeObfJarPatcher {
                         System.out.println("FRAME_FAIL " + cn.name + ": " + ex.getClass().getSimpleName() + ": " + ex.getMessage());
                         continue;
                     }
-                    ClassNode checkCn = new ClassNode();
-                    new ClassReader(outBytes).accept(checkCn, 0);
-                    for (MethodNode cmn : checkCn.methods) {
-                        try {
-                            new Analyzer<BasicValue>(new BasicVerifier()).analyze(checkCn.name, cmn);
-                            verifyPass++;
-                        } catch (Throwable ex) {
-                            verifyFail++;
-                            verifyErrs.add(checkCn.name + "." + cmn.name + cmn.desc + ": " + ex.getClass().getSimpleName() + ": " + ex.getMessage());
-                        }
-                    }
+                    int beforeErrs = verifyErrs.size();
+                    verifyPass += ClassHierarchy.verifyClassMethods(outBytes, verifyErrs);
+                    verifyFail += verifyErrs.size() - beforeErrs;
                 } else {
                     outBytes = origClassBytes.get(cn.name);
                 }

@@ -40,6 +40,27 @@ def which_vm(va: int, *, layout: SekaiImageLayout = DEFAULT_SEKAI_LAYOUT) -> int
     return -1
 
 
+class DisasmCache:
+    """按地址缓存单条 Capstone 反汇编结果，避免热循环重复切片与创建生成器。"""
+
+    def __init__(self, cs: capstone.Cs, dump: bytes, image_base: int) -> None:
+        self._cs = cs
+        self._dump = dump
+        self._image_base = image_base
+        self._cache: dict[int, object] = {}
+
+    def one(self, va: int, window: int = 15):
+        if va in self._cache:
+            return self._cache[va]
+        off = va - self._image_base
+        if not (0 <= off < len(self._dump)):
+            self._cache[va] = None
+            return None
+        ins = next(self._cs.disasm(self._dump[off : off + window], va), None)
+        self._cache[va] = ins
+        return ins
+
+
 def trace_stub_insns(
     cs: capstone.Cs,
     dump: bytes,
@@ -47,7 +68,9 @@ def trace_stub_insns(
     *,
     image_base: int = DEFAULT_SEKAI_LAYOUT.image_base,
     limit: int = 260,
+    disasm_cache: Optional[DisasmCache] = None,
 ) -> list:
+    cache = disasm_cache if disasm_cache is not None else DisasmCache(cs, dump, image_base)
     out = []
     cur = stub_va
     prev_mn = ""
@@ -55,7 +78,7 @@ def trace_stub_insns(
         off = cur - image_base
         if not (0 <= off < len(dump) - 15):
             break
-        ins = next(cs.disasm(dump[off : off + 15], cur), None)
+        ins = cache.one(cur, 15)
         if ins is None or ins.mnemonic == "int3":
             break
         out.append(ins)
@@ -85,12 +108,12 @@ def parse_stub_info(
 ) -> dict[str, object]:
     ib = layout.image_base
     info: dict[str, object] = {"entry_va": hex(entry_va)}
-    off0 = entry_va - ib
-    first = next(cs.disasm(dump[off0 : off0 + 16], entry_va), None)
+    cache = DisasmCache(cs, dump, ib)
+    first = cache.one(entry_va, 16)
     assert first is not None and first.mnemonic == "jmp" and first.op_str.startswith("0x"), (hex(entry_va), first)
     stub_va = int(first.op_str, 0)
     info["stub_va"] = hex(stub_va)
-    insns = trace_stub_insns(cs, dump, stub_va, image_base=ib)
+    insns = trace_stub_insns(cs, dump, stub_va, image_base=ib, disasm_cache=cache)
 
     for idx in range(len(insns) - 3):
         if (

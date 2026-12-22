@@ -1051,6 +1051,127 @@ class TestTmdAndJValue(unittest.TestCase):
         for crt_exit in ("exit", "_exit"):
             self.assertIn(("msvcrt.dll", crt_exit), os_env._api_handlers)
 
+    def test_stackify_core_fixes_ret_exact_match_const_store_and_pool_owner(self) -> None:
+        from prismdeobf.tmd.native_obf.normalize_core import Frame
+        from prismdeobf.tmd.native_obf.stackify_core import Ident, Stackifier
+
+        # rid_used_later 精确匹配 ("ret", rid)，不再将 r1 误命中 r10
+        self.assertFalse(Stackifier._expr_has_ret(("call", ("ret", "r10")), "r1"))
+        self.assertTrue(Stackifier._expr_has_ret(("call", ("ret", "r1")), "r1"))
+        self.assertTrue(Stackifier._expr_has_ret([("set", ("slot", 0, 32), ("ret", "r1"))], "r1"))
+
+        fr = Frame()
+        fr.local0 = 0x100
+        fr.zmin = 0x100
+        fr.zmax = 0x108
+        st_default = Stackifier({}, 0x1000, fr, {"cls": "com/demo/Foo", "name": "m", "desc": "()V", "static": True}, Ident({}), {}, False)
+        self.assertEqual(st_default.pool_owner, "com/demo/Foo")
+        st_custom = Stackifier(
+            {},
+            0x1000,
+            fr,
+            {"cls": "com/demo/Foo", "name": "m", "desc": "()V", "static": True, "pool_owner": "com/demo/Pool"},
+            Ident({}),
+            {},
+            False,
+        )
+        self.assertEqual(st_custom.pool_owner, "com/demo/Pool")
+
+        # do_store 裸常量 ("c", 42) 不应再被 inner is expr 分支误清为 None
+        st_custom.stk = []
+        st_custom.slots = {}
+        st_custom.ops = []
+        st_custom.do_store(0, ("c", 42), 32)
+        self.assertTrue(any(op[0] == "LDC" and op[1] == "int" and op[2] == 42 for op in st_custom.ops), msg=str(st_custom.ops))
+        self.assertTrue(any(op == ["ISTORE", 0] for op in st_custom.ops), msg=str(st_custom.ops))
+
+    def test_native_image_view_disasm_cache_hits(self) -> None:
+        from prismdeobf.tmd.native_obf import NativeImageView
+
+        code_rva = 0x1000
+        blob = _asm("mov eax, 7; add eax, 3; ret", code_rva)
+        reads: list[tuple[int, int]] = []
+
+        def _reader(rva: int, sz: int) -> bytes:
+            reads.append((rva, sz))
+            if rva == code_rva:
+                return blob[:sz].ljust(sz, b"\x00")
+            return b"\x00" * sz
+
+        view = NativeImageView(_reader, {code_rva: code_rva + len(blob)})
+        first = view.disasm_func(code_rva)
+        second = view.disasm_func(code_rva)
+        self.assertEqual(len(reads), 1)
+        self.assertEqual(first, second)
+        self.assertGreaterEqual(len(first), 3)
+
+    def test_replay_verifier_uses_mini_jvm_for_lifted_jvm(self) -> None:
+        from prismdeobf.api import GateStatus
+        from prismdeobf.api.ir import ConstValue, I32, IrBlock, IrFunction, ParamValue, Return
+        from prismdeobf.emitters import ReplayVerifier
+        from prismdeobf.engine import RawBinaryImage
+
+        base = 0x180001000
+        code = _asm("lea eax, [rcx + rdx]; ret", base)
+        image = RawBinaryImage(code, image_base=base, arch_kind="x86_64")
+        session, emu, _ = _new_x64_session(image)
+        emu.memory.map(base, 0x1000, MemProt.RWX, label="rv_text")
+        emu.memory.write(base, code)
+        session.save_snapshot("rv_ready")
+
+        fn = session.register_function(FunctionUnit(base, "add_fn", session.arch))
+        # ir_module 刻意保持返回 0 的空壳，若 ReplayVerifier 走错路径会报 REPLAY_MISMATCH
+        shell_ir = IrFunction("add_fn", [], I32, "entry", metadata={"delegated_jvm": True})
+        for idx in range(2):
+            pv = ParamValue(shell_ir.alloc_val_id(), I32, idx, f"p{idx}")
+            shell_ir.params.append(pv)
+            shell_ir.values[pv.val_id] = pv
+        z = ConstValue(shell_ir.alloc_val_id(), I32, 0)
+        shell_ir.values[z.val_id] = z
+        shell_ir.blocks["entry"] = IrBlock("entry", terminator=Return(z.val_id))
+        fn.ir_module = shell_ir
+        fn.metadata["java_desc"] = "(II)I"
+        fn.metadata["lifted_jvm"] = {
+            "blocks": [{
+                "label": "L_0",
+                "insns": [
+                    {"op": "ILOAD", "var": 0},
+                    {"op": "ILOAD", "var": 1},
+                    {"op": "IADD"},
+                    {"op": "IRETURN"},
+                ],
+            }],
+            "tryCatches": [],
+        }
+        report = ReplayVerifier().evaluate(session, {"snapshot": "rv_ready", "samples": [(3, 4), (10, -2), (100, 23)]})
+        self.assertEqual(report.status, GateStatus.PASS, msg=str(report))
+        self.assertEqual(report.metrics["passed"], 3)
+
+        # 同时核验 LDC_F_BITS 与 LDC_D_BITS 回放精度
+        f1 = struct.unpack("<i", struct.pack("<f", 1.5))[0]
+        f2 = struct.unpack("<i", struct.pack("<f", 2.25))[0]
+        mv = MiniJvmReplayVerifier()
+        f_ret, f_exc = mv.execute(
+            [{"label": "L_f", "insns": [{"op": "LDC_F_BITS", "value": f1}, {"op": "LDC_F_BITS", "value": f2}, {"op": "FADD"}, {"op": "FRETURN"}]}],
+            [],
+            (),
+            is_static=True,
+            desc="()F",
+        )
+        self.assertIsNone(f_exc)
+        self.assertEqual(f_ret, 3.75)
+        d1 = struct.unpack("<q", struct.pack("<d", 3.5))[0]
+        d2 = struct.unpack("<q", struct.pack("<d", 4.25))[0]
+        d_ret, d_exc = mv.execute(
+            [{"label": "L_d", "insns": [{"op": "LDC_D_BITS", "value": d1}, {"op": "LDC_D_BITS", "value": d2}, {"op": "DADD"}, {"op": "DRETURN"}]}],
+            [],
+            (),
+            is_static=True,
+            desc="()D",
+        )
+        self.assertIsNone(d_exc)
+        self.assertEqual(d_ret, 7.75)
+
 
 if __name__ == "__main__":
     unittest.main()

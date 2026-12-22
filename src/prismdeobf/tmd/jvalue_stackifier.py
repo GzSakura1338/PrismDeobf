@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
+import struct
 from typing import Callable, Mapping, Optional, Sequence
 
 from prismdeobf.api.ir import ConstValue, IrBlock, IrFunction, ParamValue, Return, VOID, I32, I64, F32, F64
 from prismdeobf.api.spi import LiftOutcome
 from prismdeobf.api.model import FunctionUnit, NativeSession
 from prismdeobf.runtime.jni import parse_jvm_signature
+from prismdeobf.runtime.mini_jvm import d2i as _mj_d2i, d2l as _mj_d2l, f32 as _mj_f32, fdiv as _mj_fdiv, i32 as _mj_i32, i64 as _mj_i64, idiv as _mj_idiv, irem as _mj_irem
 
 from .jni_driver import (
     TMD_CACHE_MAP_KEY,
@@ -43,23 +46,19 @@ MASK64 = (1 << 64) - 1
 
 
 def _to_i32(val: int) -> int:
-    v = val & MASK32
-    return v - (1 << 32) if v & (1 << 31) else v
+    return _mj_i32(val)
 
 
 def _to_i64(val: int) -> int:
-    v = val & MASK64
-    return v - (1 << 64) if v & (1 << 63) else v
+    return int(_mj_i64(val))
 
 
 def _jdiv(a: int, b: int) -> int:
-    q = abs(a) // abs(b)
-    return -q if (a < 0) ^ (b < 0) else q
+    return _mj_idiv(a, b)
 
 
 def _jrem(a: int, b: int) -> int:
-    r = abs(a) % abs(b)
-    return -r if a < 0 else r
+    return _mj_irem(a, b)
 
 
 def _load_op_for_desc(desc: str) -> str:
@@ -573,16 +572,97 @@ class MiniJvmReplayVerifier:
                     stack.append(1)
                 elif op in ("LDC_I", "LDC_J", "LDC_F", "LDC_D", "LDC_S"):
                     stack.append(ins["value"])
+                elif op == "LDC_F_BITS":
+                    bits = int(ins["value"]) & MASK32  # type: ignore[arg-type]
+                    stack.append(float(_mj_f32(struct.unpack("<f", struct.pack("<I", bits))[0])))
+                elif op == "LDC_D_BITS":
+                    bits = int(ins["value"]) & MASK64  # type: ignore[arg-type]
+                    stack.append(struct.unpack("<d", struct.pack("<Q", bits))[0])
                 elif op == "LDC_CLASS":
                     stack.append(str(ins.get("desc", "java/lang/Object")))
                 elif op in ("ILOAD", "LLOAD", "FLOAD", "DLOAD", "ALOAD"):
                     stack.append(locals_map.get(int(ins["var"]), 0))  # type: ignore[arg-type]
                 elif op in ("ISTORE", "LSTORE", "FSTORE", "DSTORE", "ASTORE"):
                     locals_map[int(ins["var"])] = stack.pop()  # type: ignore[arg-type]
+                elif op == "IINC":
+                    v_idx = int(ins["var"])  # type: ignore[arg-type]
+                    locals_map[v_idx] = _to_i32(int(locals_map.get(v_idx, 0)) + int(ins["incr"]))  # type: ignore[arg-type]
                 elif op == "DUP":
                     stack.append(stack[-1])
-                elif op == "POP":
+                elif op == "DUP2":
+                    if len(stack) >= 2 and not isinstance(stack[-1], float):
+                        stack.extend([stack[-2], stack[-1]])
+                    else:
+                        stack.append(stack[-1])
+                elif op == "SWAP":
+                    stack[-1], stack[-2] = stack[-2], stack[-1]
+                elif op in ("POP", "POP2"):
                     stack.pop()
+                elif op in ("FADD", "FSUB", "FMUL", "FDIV", "FREM", "DADD", "DSUB", "DMUL", "DDIV", "DREM"):
+                    b = float(stack.pop())  # type: ignore[arg-type]
+                    a = float(stack.pop())  # type: ignore[arg-type]
+                    is_f = op.startswith("F")
+                    if op.endswith("ADD"):
+                        rv = a + b
+                    elif op.endswith("SUB"):
+                        rv = a - b
+                    elif op.endswith("MUL"):
+                        rv = a * b
+                    elif op.endswith("DIV"):
+                        rv = _mj_fdiv(a, b)
+                    else:
+                        rv = math.fmod(a, b) if b != 0.0 else math.nan
+                    stack.append(float(_mj_f32(rv)) if is_f else rv)
+                elif op in ("FNEG", "DNEG"):
+                    rv = -float(stack.pop())  # type: ignore[arg-type]
+                    stack.append(float(_mj_f32(rv)) if op == "FNEG" else rv)
+                elif op in ("I2F", "L2F"):
+                    stack.append(float(_mj_f32(float(int(stack.pop())))))  # type: ignore[arg-type]
+                elif op in ("I2D", "L2D", "F2D"):
+                    stack.append(float(stack.pop()))  # type: ignore[arg-type]
+                elif op == "D2F":
+                    stack.append(float(_mj_f32(float(stack.pop()))))  # type: ignore[arg-type]
+                elif op in ("F2I", "D2I"):
+                    stack.append(_mj_d2i(float(stack.pop())))  # type: ignore[arg-type]
+                elif op in ("F2L", "D2L"):
+                    stack.append(int(_mj_d2l(float(stack.pop()))))  # type: ignore[arg-type]
+                elif op in ("FCMPL", "FCMPG", "DCMPL", "DCMPG"):
+                    b = float(stack.pop())  # type: ignore[arg-type]
+                    a = float(stack.pop())  # type: ignore[arg-type]
+                    if math.isnan(a) or math.isnan(b):
+                        stack.append(1 if op.endswith("G") else -1)
+                    else:
+                        stack.append(-1 if a < b else (1 if a > b else 0))
+                elif op == "I2C":
+                    stack.append(int(stack.pop()) & 0xFFFF)  # type: ignore[arg-type]
+                elif op in ("NEWARRAY", "ANEWARRAY"):
+                    length = max(0, int(stack.pop()))  # type: ignore[arg-type]
+                    stack.append([0 if op == "NEWARRAY" else None] * length)
+                elif op == "ARRAYLENGTH":
+                    arr = stack.pop()
+                    stack.append(len(arr) if isinstance(arr, list) else 0)
+                elif op in ("IALOAD", "LALOAD", "FALOAD", "DALOAD", "AALOAD", "BALOAD", "CALOAD", "SALOAD"):
+                    idx = int(stack.pop())  # type: ignore[arg-type]
+                    arr = stack.pop()
+                    stack.append(arr[idx] if isinstance(arr, list) else 0)
+                elif op in ("IASTORE", "LASTORE", "FASTORE", "DASTORE", "AASTORE", "BASTORE", "CASTORE", "SASTORE"):
+                    val = stack.pop()
+                    idx = int(stack.pop())  # type: ignore[arg-type]
+                    arr = stack.pop()
+                    if isinstance(arr, list):
+                        arr[idx] = val
+                elif op in ("IFNULL", "IFNONNULL"):
+                    a = stack.pop()
+                    take = (a is None) if op == "IFNULL" else (a is not None)
+                    if take:
+                        pc = label_pc[str(ins["target"])]
+                        continue
+                elif op in ("IF_ACMPEQ", "IF_ACMPNE"):
+                    b, a = stack.pop(), stack.pop()
+                    take = (a is b) if op == "IF_ACMPEQ" else (a is not b)
+                    if take:
+                        pc = label_pc[str(ins["target"])]
+                        continue
                 elif op in ("IADD", "ISUB", "IMUL", "IDIV", "IREM", "IAND", "IOR", "IXOR", "ISHL", "ISHR", "IUSHR"):
                     b = int(stack.pop())  # type: ignore[arg-type]
                     a = int(stack.pop())  # type: ignore[arg-type]
@@ -675,6 +755,13 @@ class NativeObfJValueLifter:
     strategy_id = "tmd-jvalue-stackify"
 
     def score_suitability(self, session: NativeSession, fn: FunctionUnit) -> float:
+        img_view = session.get_ext(TMD_IMAGE_VIEW_KEY)
+        obf_kinds = session.get_ext(TMD_HELPER_KINDS_KEY)
+        obf_cache = session.get_ext(TMD_NATIVE_OBF_CACHE_KEY)
+        if img_view is not None and obf_kinds is not None and obf_cache is not None and fn.binding is not None:
+            rva = fn.entry_addr - session.image.image_base
+            if rva in img_view.funcs:  # type: ignore[attr-defined]
+                return 0.98
         if fn.metadata.get("native_obf"):
             return 0.95
         if not session.emulator.memory.is_mapped(fn.entry_addr, 16):
@@ -722,15 +809,32 @@ class NativeObfJValueLifter:
                         is_static=fn.binding.is_static,
                         rva=rva,
                         is_interface_fn=is_itf_fn,
+                        pool_owner=str(fn.metadata["pool_owner"]) if fn.metadata.get("pool_owner") else None,
+                        internal_helper_prefixes=tuple(fn.metadata.get("internal_helper_prefixes", ())),  # type: ignore[arg-type]
                     )
                 except Exception as exc:
                     return LiftOutcome(False, self.strategy_id, reason=f"native_obf 提升异常: {exc}")
+                passed = 0
+                failed = 0
+                diags = [f"{a:#x}: {e}" for a, e in errors[:5]]
+                if fn.golden_traces and not errors:
+                    stubs = config.get("java_stubs")
+                    verifier = MiniJvmReplayVerifier(stubs if isinstance(stubs, Mapping) else None)
+                    for tr in fn.golden_traces:
+                        actual, exc = verifier.execute(blocks_json, tries_json, tr.args, is_static=fn.binding.is_static, desc=fn.binding.java_desc)
+                        if actual == tr.return_value and ((exc is None) == (tr.exception is None)):
+                            passed += 1
+                        else:
+                            failed += 1
+                            diags.append(f"replay mismatch args={tr.args}: expected={tr.return_value}/{tr.exception} actual={actual}/{exc}")
                 fn.metadata["lifted_jvm"] = {
                     "strategy": self.strategy_id,
                     "blocks": blocks_json,
                     "tryCatches": tries_json,
                     "errors": [[a, str(e)] for a, e in errors],
                     "frame": meta,
+                    "replayPassed": passed,
+                    "replayFailed": failed,
                 }
                 p_types = parse_jvm_signature(fn.binding.java_desc)[0]
                 ret_ir_type = _ir_type_for_desc(str(meta["retDesc"]))
@@ -751,14 +855,17 @@ class NativeObfJValueLifter:
                     def_val = ConstValue(ir_fn.alloc_val_id(), ret_ir_type, 0.0 if ret_ir_type in (F32, F64) else 0)
                     ir_fn.values[def_val.val_id] = def_val
                     ir_fn.blocks["entry"] = IrBlock("entry", terminator=Return(def_val.val_id))
-                ok_conf = 0.95 if not errors else 0.55
+                succeeded = (not errors) and (failed == 0)
+                ok_conf = 0.95 if succeeded else 0.55
                 return LiftOutcome(
-                    succeeded=not errors,
+                    succeeded=succeeded,
                     strategy_id=self.strategy_id,
                     ir_function=ir_fn,
                     confidence=ok_conf,
-                    reason=f"native_obf 提升完成: blocks={len(blocks_json)}, tries={len(tries_json)}, errors={len(errors)}",
-                    diagnostics=tuple(f"{a:#x}: {e}" for a, e in errors[:5]),
+                    self_check_passed=passed,
+                    self_check_failed=failed,
+                    reason=f"native_obf 提升完成: blocks={len(blocks_json)}, tries={len(tries_json)}, errors={len(errors)}, replay_failed={failed}",
+                    diagnostics=tuple(diags),
                 )
 
         mem = session.emulator.memory
@@ -858,12 +965,12 @@ class NativeObfJValueLifter:
 
         confidence = 0.9 if (failed == 0 and (passed > 0 or bool(blocks_json))) else 0.65
         return LiftOutcome(
-            succeeded=True,
+            succeeded=(failed == 0),
             strategy_id=self.strategy_id,
             ir_function=ir_fn,
             confidence=confidence,
             self_check_passed=passed,
             self_check_failed=failed,
-            reason=f"tmd-jvalue-stackify 完成: blocks={len(folded_blocks)}, tries={len(folded_tries)}, folds={fold_count}",
+            reason=f"tmd-jvalue-stackify 完成: blocks={len(folded_blocks)}, tries={len(folded_tries)}, folds={fold_count}, replay_failed={failed}",
             diagnostics=tuple(diags),
         )

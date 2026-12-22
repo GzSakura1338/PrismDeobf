@@ -160,7 +160,7 @@ class TmdUnpackPass:
                     for wh in list(write_hook_handles):
                         try:
                             emu.remove_hook(wh)
-                        except Exception:
+                        except (KeyError, ValueError, RuntimeError):
                             pass
                     write_hook_handles.clear()
 

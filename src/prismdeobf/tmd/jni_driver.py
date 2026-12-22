@@ -552,6 +552,8 @@ class TmdJniPhasePass:
         class_map: dict[str, dict[str, object]] = {}
         loader_triple: Optional[tuple[str, str, str]] = None
         hidden_owners: set[str] = set()
+        pending_clinits: list[tuple[str, str, int]] = []
+        loader_prefix: Optional[str] = None
         if self._auto_register or self._native_classes_json:
             loader_triple, class_map = self._load_native_classes(jni)
             # 从已注册绑定里找到加载器入口 (ILjava/lang/Class;)V
@@ -561,6 +563,9 @@ class TmdJniPhasePass:
                     if loader_triple is None or (b.java_owner == loader_triple[0] and b.java_name == loader_triple[1]):
                         loader_binding = b
                         break
+            if loader_binding is not None:
+                if "/" in loader_binding.java_owner:
+                    loader_prefix = loader_binding.java_owner.rsplit("/", 1)[0] + "/"
             if loader_binding is not None and class_map:
                 loader_cls_h = jni._find_class_handle(loader_binding.java_owner)
                 call_b = ExecBudget(max_instructions=self._call_budget, max_wall_seconds=60.0, slice_insns=self._slice_insns)
@@ -569,7 +574,6 @@ class TmdJniPhasePass:
                     ordered = ordered[:self._max_classes]
                 reg_count = 0
                 clinit_count = 0
-                pending_clinits: list[tuple[str, str, int]] = []
                 for cls_name, info in ordered:
                     cid = int(info.get("id", -1))  # type: ignore[arg-type]
                     if cid < 0:
@@ -596,6 +600,7 @@ class TmdJniPhasePass:
                     print(f"[tmd.jni-phase] 自动注册类={reg_count}, 执行隐藏clinit={clinit_count}, 累计绑定={len(jni.discovered_bindings())}", flush=True)
 
             # 同步全部 RegisterNatives 绑定进 session 并标记提升筛选
+            unique_pool_owner = next(iter(hidden_owners)) if len(hidden_owners) == 1 else None
             native_acc_map: dict[tuple[str, str, str], int] = {}
             for cls_name, info in class_map.items():
                 for nat in info.get("natives", ()):  # type: ignore[attr-defined]
@@ -623,18 +628,23 @@ class TmdJniPhasePass:
                 if should_lift:
                     fn.metadata["native_obf"] = True
                     fn.metadata.pop("skip_lift", None)
+                    if unique_pool_owner and not fn.metadata.get("pool_owner"):
+                        fn.metadata["pool_owner"] = unique_pool_owner
+                    if loader_prefix and not fn.metadata.get("internal_helper_prefixes"):
+                        fn.metadata["internal_helper_prefixes"] = (loader_prefix,)
                 else:
                     fn.metadata["skip_lift"] = True
 
         data_ranges = self._data_va_ranges(session)
-        cache_map = driver.run_clinit_and_scan_cache(session, self._clinit_vas, data_ranges=data_ranges, cls_name=self._cls_name)
-
-        # 构建实时 NativeImageView、纯结构化 helper 分类并按需重放 lazy_* 解析器
+        cache_map: dict[int, dict[str, object]] = {}
         obf_cache: dict[str, dict[str, object]] = {}
         helper_kinds: dict[int, list[str]] = {}
         lazy_total = 0
         lazy_ok = 0
         if self._replay_lazy or self._auto_register:
+            # 若显式传入了自定义 clinit 列表，仅执行调用而推迟统一缓存扫描至懒解析之后
+            if self._clinit_vas:
+                driver.run_clinit_and_scan_cache(session, self._clinit_vas, data_ranges=(), cls_name=self._cls_name)
             img_view = NativeImageView.from_session(session)
             session.put_ext(TMD_IMAGE_VIEW_KEY, img_view)
             func_rvas = sorted({
@@ -659,6 +669,8 @@ class TmdJniPhasePass:
 
             if self._replay_lazy and func_rvas:
                 lazy_sites = collect_lazy_call_sites(img_view, func_rvas, helper_kinds)
+                # 优先重放 lazy_class 填充类句柄，再重放依赖类句柄的 method/field 解析器
+                lazy_sites.sort(key=lambda e: (0 if e["kind"] == "lazy_class" else 1, int(e["fn"])))  # type: ignore[arg-type]
                 lazy_total = len(lazy_sites)
                 dummy_loader = jni._find_class_handle("java/lang/ClassLoader")
                 lazy_b = ExecBudget(max_instructions=50_000_000, max_wall_seconds=10.0, slice_insns=min(self._slice_insns, 5_000_000))
@@ -683,7 +695,7 @@ class TmdJniPhasePass:
                 if self._progress_log:
                     print(f"[tmd.jni-phase] 懒解析重放: {lazy_ok}/{lazy_total} ok", flush=True)
 
-            if self._replay_lazy and 'pending_clinits' in locals() and pending_clinits:
+            if self._replay_lazy and pending_clinits:
                 bd_by_name = {b.java_name: b for b in jni.discovered_bindings()}
                 call_b = ExecBudget(max_instructions=self._call_budget, max_wall_seconds=60.0, slice_insns=self._slice_insns)
                 for hm, ho, ch in pending_clinits:
@@ -693,14 +705,24 @@ class TmdJniPhasePass:
                         jni._pending_exception = None
                         emu.call(fn_bd.native_addr, (jni.env_ptr, hc, ch), budget=call_b)
 
+            # 仅扫描一遍 data_ranges，同时填充 int VA 与 hex RVA 两套缓存视图
             for lo, hi in data_ranges:
                 raw_found = jni.scan_cached_handles(emu, lo, hi)
                 for va_hex, info in raw_found.items():
-                    rva_int = int(va_hex, 16) - base
+                    va_int = int(va_hex, 16)
+                    rva_int = va_int - base
                     obf_cache[f"{rva_int:x}"] = info
+                    cache_map[va_int] = info
             session.put_ext(TMD_NATIVE_OBF_CACHE_KEY, obf_cache)
+            existing_cache = session.get_ext(TMD_CACHE_MAP_KEY)
+            if isinstance(existing_cache, dict):
+                existing_cache.update(cache_map)
+            else:
+                session.put_ext(TMD_CACHE_MAP_KEY, cache_map)
             if self._progress_log:
                 print(f"[tmd.jni-phase] 全局句柄缓存扫描完成: {len(obf_cache)} 项, 总耗时={time.monotonic() - t0:.1f}s", flush=True)
+        else:
+            cache_map = driver.run_clinit_and_scan_cache(session, self._clinit_vas, data_ranges=data_ranges, cls_name=self._cls_name)
 
         report = {
             "dllmain": dllmain_status,

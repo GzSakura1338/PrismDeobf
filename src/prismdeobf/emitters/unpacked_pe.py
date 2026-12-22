@@ -25,11 +25,9 @@ class UnpackedBinaryEmitter:
         for sec in img.sections():
             if sec.raw_size > 0 and session.memory.is_mapped(sec.va, 1):
                 take = min(sec.raw_size, sec.vsize)
-                try:
+                if session.memory.is_mapped(sec.va, take):
                     mem_data = session.memory.read(sec.va, take)
                     buf[sec.raw_offset:sec.raw_offset + take] = mem_data
-                except Exception:
-                    pass
         oep_va = session.get_ext_value("oep_va") if hasattr(session, "get_ext_value") else None
         if oep_va is None:
             from prismdeobf.api.model import ContextKey

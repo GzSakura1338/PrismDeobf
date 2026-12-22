@@ -1,3 +1,4 @@
+from collections import deque
 from . import sym_core as sym
 from .sym_core import is_c, const, simp, trunc, ext, eval_cc, width, mask, sx
 
@@ -86,11 +87,11 @@ def detect_frame(blocks, entry, nparams=None, void=False, lifter=None):
                     else:
                         fr.ret_off = rv[1]
                     break
-    todo = [entry]
+    todo = deque([entry])
     seen = set()
     order = []
     while todo:
-        a = todo.pop(0)
+        a = todo.popleft()
         if a in seen or a not in blocks:
             continue
         seen.add(a)
@@ -585,9 +586,9 @@ class Normalizer:
                     v = args[1]
                     steps += 1
         seen = {start}
-        todo = [(start, 0)]
+        todo = deque([(start, 0)])
         while todo:
-            a, d = todo.pop(0)
+            a, d = todo.popleft()
             b = self.blocks.get(a)
             if b is None:
                 continue

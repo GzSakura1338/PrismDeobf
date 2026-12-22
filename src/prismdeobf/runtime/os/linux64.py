@@ -8,6 +8,8 @@ from prismdeobf.api.emu import CpuException, EmuContext, MemProt, StopReason
 from prismdeobf.api.model import BinaryImage
 from prismdeobf.api.spi import ApiHandler
 
+from .common import PosixSyscallMixin, align_up as _align_up
+
 PAGE = 0x1000
 MASK64 = (1 << 64) - 1
 LINUX_STACK_TOP = 0x00007FFFFFFFE000
@@ -15,13 +17,10 @@ LINUX_STACK_SIZE = 0x200000
 LINUX_MMAP_BASE = 0x00007F0000000000
 
 
-def _align_up(val: int, align: int = PAGE) -> int:
-    return (val + align - 1) & ~(align - 1)
-
-
-class LinuxX64OsEnv:
+class LinuxX64OsEnv(PosixSyscallMixin):
     env_id = "linux-x64"
     supported_arches = frozenset({ArchKind.X86_64})
+    _mmap_label = "mmap"
 
     def __init__(self) -> None:
         self._syscall_handlers: dict[int, ApiHandler] = {}
@@ -38,51 +37,6 @@ class LinuxX64OsEnv:
         self.register_syscall_handler(39, lambda _e, _a: 1000)
         self.register_syscall_handler(228, self._sys_clock_gettime)
         self.register_syscall_handler(231, self._sys_exit_group)
-
-    def _sys_mmap(self, emu: EmuContext, args) -> int:
-        addr, size, prot = args.u64(0), _align_up(max(args.u64(1), 1)), args.u32(2)
-        mprot = MemProt.NONE
-        if prot & 1:
-            mprot |= MemProt.READ
-        if prot & 2:
-            mprot |= MemProt.WRITE
-        if prot & 4:
-            mprot |= MemProt.EXEC
-        if addr == 0:
-            addr = self._mmap_ptr
-            self._mmap_ptr += size
-        emu.memory.map(addr, size, mprot or MemProt.RW, label="mmap")
-        return addr
-
-    def _sys_mprotect(self, emu: EmuContext, args) -> int:
-        addr, size, prot = args.u64(0), max(args.u64(1), 1), args.u32(2)
-        mprot = MemProt.NONE
-        if prot & 1:
-            mprot |= MemProt.READ
-        if prot & 2:
-            mprot |= MemProt.WRITE
-        if prot & 4:
-            mprot |= MemProt.EXEC
-        emu.memory.protect(addr, size, mprot)
-        return 0
-
-    def _sys_brk(self, _emu: EmuContext, args) -> int:
-        req = args.u64(0)
-        if req > self._brk_ptr:
-            self._brk_ptr = _align_up(req)
-        return self._brk_ptr
-
-    def _sys_clock_gettime(self, emu: EmuContext, args) -> int:
-        out = args.u64(1)
-        if out:
-            ns = emu.virtual_tsc
-            emu.memory.write_u64(out, ns // 1_000_000_000)
-            emu.memory.write_u64(out + 8, ns % 1_000_000_000)
-        return 0
-
-    def _sys_exit_group(self, emu: EmuContext, args) -> int:
-        emu.request_stop(StopReason.RETURNED, f"exit_group({args.i32(0)})")
-        return 0
 
     def _on_syscall(self, emu: EmuContext) -> None:
         num = emu.read_reg("rax")

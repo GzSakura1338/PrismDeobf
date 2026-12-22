@@ -178,6 +178,7 @@ class LiftersAndReplayTest(unittest.TestCase):
         self.assertIn(NativeTag.OBFUSCATED_CFF, fn.tags)
         assert out.ir_function is not None
         self.assertIn("cff_dispatcher_addr", out.ir_function.metadata)
+        self.assertGreater(out.ir_function.metadata.get("cff_rewired_edges", 0), 0)
 
         interp = IrInterpreter()
         for a, b in [(0, 0), (3, 4), (10, 20), (100, 7)]:
@@ -209,6 +210,59 @@ class LiftersAndReplayTest(unittest.TestCase):
         self.assertEqual(len(rec.attempts), 2)
         self.assertFalse(rec.attempts[0][1])
         self.assertTrue(rec.attempts[1][1])
+
+    def test_ssa_sym_folds_and_router_skips_shared_cfg_failures(self) -> None:
+        base = 0x180001000
+        fold_code = assemble_x64(
+            """
+            mov eax, 10
+            add eax, 32
+            xor eax, 0
+            ret
+            """,
+            base,
+        )
+        s = self._make_session(fold_code, base)
+        fn = s.register_function(FunctionUnit(base, "fold_fn", s.arch))
+        out = SsaSymLifter().lift(s, fn, {})
+        self.assertTrue(out.succeeded, msg=out.reason)
+        assert out.ir_function is not None
+        self.assertIn("ssa_sym_folded", out.ir_function.metadata)
+        self.assertTrue(out.ir_function.metadata["ssa_sym_folded"])
+        self.assertEqual(IrInterpreter().execute(out.ir_function, []).return_value, 42)
+
+        # 含不支持 call 指令的函数：首个共享 CFG 策略失败后，后续共享策略应被跳过且不重复调用 lift()
+        call_addr = base + 0x100
+        call_code = assemble_x64("call 0x180001200; ret", call_addr)
+        s.emulator.memory.write(call_addr, call_code)
+        fn_call = s.register_function(FunctionUnit(call_addr, "call_fail_fn", s.arch))
+
+        calls: list[str] = []
+
+        class _CountingWrapper:
+            def __init__(self, inner) -> None:
+                self._inner = inner
+                self.strategy_id = inner.strategy_id
+
+            def score_suitability(self, sess, f) -> float:
+                return 0.9 if self.strategy_id == "stackframe-jvalue" else 0.8
+
+            def lift(self, sess, f, cfg):
+                calls.append(self.strategy_id)
+                return self._inner.lift(sess, f, cfg)
+
+        router = AdaptiveLifterRouter([
+            _CountingWrapper(StackFrameJValueLifter()),
+            _CountingWrapper(SsaSymLifter()),
+            _CountingWrapper(RegWebUnrollLifter()),
+        ])
+        res = router.lift_function(s, fn_call, config={})
+        self.assertFalse(res.succeeded)
+        self.assertEqual(calls, ["stackframe-jvalue"])
+        rec = router.history[-1]
+        self.assertEqual(len(rec.attempts), 3)
+        self.assertIn("跳过重复失败的共享 CFG 提升引擎", rec.attempts[1][2])
+        self.assertIn("跳过重复失败的共享 CFG 提升引擎", rec.attempts[2][2])
 
 
 if __name__ == "__main__":

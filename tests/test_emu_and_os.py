@@ -191,6 +191,43 @@ class EmuAndOsTest(unittest.TestCase):
         res = emu.call(code_va, abi="sysv64")
         self.assertEqual(res.return_value, 1000)
 
+    def test_memory_batch_ops_and_snapshot_release_unhooks_dirty_tracker(self) -> None:
+        arch = X86_64ArchSpec()
+        emu = EmuContextImpl(arch)
+        base = 0x500000
+        emu.memory.map(base, 0x4000, MemProt.RW, label="batch_rw")
+        payload = bytes((i * 13 + 7) & 0xFF for i in range(0x4000))
+        emu.memory.write(base, payload)
+        # 在第 3 页埋入 xgetbv 签名 (0f 01 d0) 并验证连续页 protect(RX) 触发 _on_exec_bytes
+        emu.memory.write(base + 0x2010, b"\x0f\x01\xd0")
+        seen_exec: list[tuple[int, bytes]] = []
+        emu.memory._on_exec_bytes = lambda addr, raw: seen_exec.append((addr, raw))
+        emu.memory.protect(base, 0x3000, MemProt.RX)
+        self.assertEqual(len(seen_exec), 1)
+        self.assertIn(b"\x0f\x01\xd0", seen_exec[0][1])
+        self.assertEqual(emu.memory.prot_of(base + 0x1000), MemProt.RX)
+        self.assertEqual(emu.memory.prot_of(base + 0x3000), MemProt.RW)
+
+        snap = emu.memory.save_snapshot("s0", emu.dump_regs())
+        self.assertIsNotNone(emu._dirty_hook_handle)
+
+        # 改写多页、取消映射第 4 页并新映射第 6 页，然后恢复快照核对一致性
+        emu.memory.protect(base, 0x1000, MemProt.RW)
+        emu.memory.write(base, b"\xAA" * 0x1000)
+        emu.memory.write(base + 0x3000, b"\xBB" * 0x1000)
+        emu.memory.unmap(base + 0x3000, 0x1000)
+        emu.memory.map(base + 0x6000, 0x2000, MemProt.RW, label="extra")
+
+        emu.memory.restore_snapshot(snap)
+        self.assertFalse(emu.memory.is_mapped(base + 0x6000, 0x1000))
+        self.assertTrue(emu.memory.is_mapped(base + 0x3000, 0x1000))
+        self.assertEqual(emu.memory.prot_of(base), MemProt.RX)
+        self.assertEqual(emu.memory.read(base, 0x1000), payload[:0x1000])
+        self.assertEqual(emu.memory.read(base + 0x3000, 0x1000), payload[0x3000:])
+
+        emu.memory.release_snapshot()
+        self.assertIsNone(emu._dirty_hook_handle)
+
 
 if __name__ == "__main__":
     unittest.main()

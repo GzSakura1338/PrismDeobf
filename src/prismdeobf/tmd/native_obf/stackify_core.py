@@ -1,14 +1,13 @@
+from collections import deque
 import json
 import re
 import struct
 
+from prismdeobf.api.spi import LiftError
+
 from . import sym_core as sym
 from .sym_core import is_c, width, mask, sx
 from .normalize_core import kind_of
-
-
-class LiftError(Exception):
-    pass
 
 
 def jtype(c):
@@ -91,7 +90,7 @@ class Stackifier:
         self.dispatches = []
         self.extra_order = []
         self.try_table = []
-        self.pool_owner = method.get("pool_owner") or "skidonion/vJVcE/___/____"
+        self.pool_owner = method.get("pool_owner") or method.get("cls", "")
         self.pool_fields = set()
         self.wide_hints = {}
         self.amb_local_ops = {}
@@ -375,8 +374,8 @@ class Stackifier:
                 if self.sp() - self.stk[-1].w == rr[1]:
                     self.do_conv(rr[1], expr)
         r = self.read(expr)
-        if r is None or r[0] != "cs":
-            r = self.read(inner) if inner is not expr else None
+        if inner is not expr and (r is None or r[0] != "cs"):
+            r = self.read(inner)
         if r is not None and r[0] == "c":
             sbits = 64 if self.ltypes.get(idx) in ("J", "D", "A") or bits == 64 else 32
             self.push_const(self.sp(), r[1], sbits)
@@ -572,12 +571,6 @@ class Stackifier:
             self.emit("GETSTATIC", self.pool_owner, fname, "Ljava/lang/Object;")
             self.stk.append(Entry("A"))
             return
-        if k == "fop":
-            return self.do_fop(depth, expr)
-        if k == "fx":
-            return self.do_fx(depth, expr)
-        if k == "c" and len(expr) > 2:
-            return self.push_fconst(depth, expr)
         if k in ("t", "x"):
             inner = expr
             while inner[0] in ("t", "x"):
@@ -1323,12 +1316,22 @@ class Stackifier:
         self.emit("ANEWARRAY", c["name"])
         return self.consume_result(rid, "A", effects, i)
 
+    @staticmethod
+    def _expr_has_ret(obj, rid):
+        if isinstance(obj, tuple):
+            if len(obj) >= 2 and obj[0] == "ret" and obj[1] == rid:
+                return True
+            return any(Stackifier._expr_has_ret(x, rid) for x in obj)
+        if isinstance(obj, list):
+            return any(Stackifier._expr_has_ret(x, rid) for x in obj)
+        return False
+
     def rid_used_later(self, rid, effects, i, blk=None):
         for ef in effects[i + 1:]:
-            if rid in repr(ef):
+            if self._expr_has_ret(ef, rid):
                 return True
         t = self.cur_term
-        return t is not None and rid in repr(t)
+        return t is not None and self._expr_has_ret(t, rid)
 
     def j_IsInstanceOf(self, name, args, rid, effects, i):
         cls = self.ident.get(args[2][1], "class") if args[2][0] == "glob" else None
@@ -1551,11 +1554,11 @@ class Stackifier:
     # ---- driver ---------------------------------------------------------
     def run(self):
         self.compute_live()
-        order = [self.entry]
+        order = deque([self.entry])
         done = set()
         errors = []
         while order:
-            a = order.pop(0)
+            a = order.popleft()
             if a in done or a not in self.blocks:
                 continue
             done.add(a)

@@ -661,395 +661,417 @@ class JniHostAbi:
             return bits
         return 0
 
+    def _jni_lookup_op(self, emu: EmuContext, args: AbiArgs, name: str) -> Optional[int]:
+        if name == "GetVersion":
+            return 0x00010008
+        if name == "GetJavaVM":
+            out_ptr = args.u64(1)
+            if out_ptr:
+                self._write_ptr(emu, out_ptr, self._vm_ptr)
+            return 0
+        if name == "DefineClass":
+            cls_name = _read_mutf8(emu, args.u64(1))
+            buf_ptr = args.u64(3)
+            buf_len = args.i32(4)
+            if buf_ptr and 0 < buf_len < 0x400000:
+                self.defined_classes[cls_name] = emu.memory.read(buf_ptr, buf_len)
+            h = self._find_class_handle(cls_name)
+            self._record("DefineClass", cls_name, (buf_len,), h)
+            return h
+        if name == "FindClass":
+            cls_name = _read_mutf8(emu, args.u64(1))
+            handled, mocked = self._consult_controller(emu, name, cls_name, (), "Object")
+            if handled:
+                return mocked
+            h = self._find_class_handle(cls_name)
+            self._record("FindClass", cls_name, (), h)
+            return h
+        if name in ("GetMethodID", "GetStaticMethodID"):
+            cls_obj = self._h2o.get(args.u64(1))
+            mname = _read_mutf8(emu, args.u64(2))
+            msig = _read_mutf8(emu, args.u64(3))
+            owner = cls_obj.value if isinstance(cls_obj, _JObj) and isinstance(cls_obj.value, str) else "unknown"
+            is_static = name == "GetStaticMethodID"
+            if self._jar_index is not None and not self._jar_index.has_method(owner, mname, msig):
+                self._record("MetadataMiss", f"{owner}.{mname}{msig}", ())
+            mid = self._alloc_handle(
+                _JMember(owner, mname, msig, is_static),
+                SymbolicHostObject(self._next_handle, "method", owner, mname, msig, is_static),
+            )
+            self._record(name, f"{owner}.{mname}{msig}", (), mid)
+            return mid
+        if name in ("GetFieldID", "GetStaticFieldID"):
+            cls_obj = self._h2o.get(args.u64(1))
+            fname = _read_mutf8(emu, args.u64(2))
+            fsig = _read_mutf8(emu, args.u64(3))
+            owner = cls_obj.value if isinstance(cls_obj, _JObj) and isinstance(cls_obj.value, str) else "unknown"
+            is_static = name == "GetStaticFieldID"
+            fid = self._alloc_handle(
+                _JMember(owner, fname, fsig, is_static),
+                SymbolicHostObject(self._next_handle, "field", owner, fname, fsig, is_static),
+            )
+            self._record(name, f"{owner}.{fname}:{fsig}", (), fid)
+            return fid
+        if name == "RegisterNatives":
+            cls_obj = self._h2o.get(args.u64(1))
+            owner = cls_obj.value if isinstance(cls_obj, _JObj) and isinstance(cls_obj.value, str) else "unknown"
+            methods_ptr = args.u64(2)
+            count = args.i32(3)
+            stride = self._ptr_size * 3
+            for idx in range(max(count, 0)):
+                base = methods_ptr + idx * stride
+                n_ptr = self._read_ptr(emu, base)
+                s_ptr = self._read_ptr(emu, base + self._ptr_size)
+                f_ptr = self._read_ptr(emu, base + self._ptr_size * 2)
+                mname = _read_mutf8(emu, n_ptr)
+                msig = _read_mutf8(emu, s_ptr)
+                is_static = False
+                if self._jar_index is not None:
+                    cm = self._jar_index.get_class(owner)
+                    if cm and (mname, msig) in cm.methods:
+                        is_static = bool(cm.methods[(mname, msig)] & 0x0008)
+                binding = JniBinding(f_ptr, owner, mname, msig, is_static, "RegisterNatives")
+                self._bindings.append(binding)
+                self._record("RegisterNatives", f"{owner}.{mname}{msig}", (f_ptr,), 0)
+            return 0
+        return None
+
+    def _jni_string_buffer_op(self, emu: EmuContext, args: AbiArgs, name: str) -> Optional[int]:
+        if name == "NewStringUTF":
+            text = _read_mutf8(emu, args.u64(1))
+            handled, mocked = self._consult_controller(emu, name, text, (), "Object")
+            if handled:
+                return mocked
+            self.captured_strings.append(text)
+            h = self._alloc_handle(_JObj("java/lang/String", text), SymbolicHostObject(self._next_handle, "string", "java/lang/String", text))
+            self._record("NewStringUTF", text, (), h)
+            return h
+        if name == "NewString":
+            ptr, length = args.u64(1), max(args.i32(2), 0)
+            text = emu.memory.read(ptr, length * 2).decode("utf-16le", errors="replace") if ptr and length > 0 else ""
+            h = self._alloc_handle(_JObj("java/lang/String", text), SymbolicHostObject(self._next_handle, "string", "java/lang/String", text))
+            self._record("NewString", text, (), h)
+            return h
+        if name == "GetStringLength":
+            s_obj = self._h2o.get(args.u64(1))
+            text = s_obj.value if isinstance(s_obj, _JObj) and isinstance(s_obj.value, str) else ""
+            return len(text)
+        if name == "GetStringChars":
+            s_obj = self._h2o.get(args.u64(1))
+            text = s_obj.value if isinstance(s_obj, _JObj) and isinstance(s_obj.value, str) else ""
+            buf = self._alloc_heap(text.encode("utf-16le") + b"\x00\x00")
+            if args.u64(2):
+                emu.memory.write_u8(args.u64(2), 0)
+            return buf
+        if name == "GetStringUTFChars":
+            s_obj = self._h2o.get(args.u64(1))
+            text = s_obj.value if isinstance(s_obj, _JObj) and isinstance(s_obj.value, str) else ""
+            buf = self._alloc_heap(_encode_mutf8(text) + b"\x00")
+            is_copy = args.u64(2)
+            if is_copy:
+                emu.memory.write_u8(is_copy, 0)
+            return buf
+        if name == "GetStringUTFLength":
+            s_obj = self._h2o.get(args.u64(1))
+            text = s_obj.value if isinstance(s_obj, _JObj) and isinstance(s_obj.value, str) else ""
+            return len(_encode_mutf8(text))
+        if name == "NewDirectByteBuffer":
+            addr = args.u64(1)
+            cap = args.i64(2)
+            if not addr or cap < 0:
+                return 0
+            h = self._alloc_handle(_JObj("java/nio/DirectByteBuffer", (addr, cap)))
+            self._record("NewDirectByteBuffer", f"{addr:#x}", (cap,), h)
+            return h
+        if name == "GetDirectBufferAddress":
+            h = args.u64(1)
+            obj = self._h2o.get(h)
+            addr = int(obj.value[0]) if isinstance(obj, _JObj) and isinstance(obj.value, tuple) and len(obj.value) == 2 else 0
+            self._record("GetDirectBufferAddress", f"{h:#x}", (), addr)
+            return addr
+        if name == "GetDirectBufferCapacity":
+            h = args.u64(1)
+            obj = self._h2o.get(h)
+            cap = int(obj.value[1]) if isinstance(obj, _JObj) and isinstance(obj.value, tuple) and len(obj.value) == 2 else -1
+            self._record("GetDirectBufferCapacity", f"{h:#x}", (), cap)
+            return cap
+        return None
+
+    def _jni_ref_exc_obj_op(self, emu: EmuContext, args: AbiArgs, name: str) -> Optional[int]:
+        if name in (
+            "ReleaseStringChars", "GetStringRegion", "GetStringUTFRegion", "EnsureLocalCapacity", "PushLocalFrame",
+            "ReleaseStringUTFChars", "DeleteLocalRef", "DeleteGlobalRef", "DeleteWeakGlobalRef", "MonitorEnter", "MonitorExit",
+        ):
+            return 0
+        if name in ("PopLocalFrame", "NewGlobalRef", "NewLocalRef", "NewWeakGlobalRef"):
+            return args.u64(1)
+        if name == "GetSuperclass":
+            return self._find_class_handle("java/lang/Object")
+        if name in ("IsAssignableFrom", "GetObjectRefType"):
+            return 1
+        if name in ("FromReflectedMethod", "FromReflectedField", "ToReflectedMethod", "ToReflectedField", "GetModule"):
+            return self._alloc_handle(_JObj("reflect"))
+        if name == "Throw":
+            t_obj = self._h2o.get(args.u64(1))
+            owner = t_obj.cls if isinstance(t_obj, _JObj) else "java/lang/Throwable"
+            self._pending_exception = f"{owner}: thrown"
+            self._record("Throw", owner, (), 0)
+            return 0
+        if name == "ThrowNew":
+            cls_obj = self._h2o.get(args.u64(1))
+            owner = cls_obj.value if isinstance(cls_obj, _JObj) and isinstance(cls_obj.value, str) else "java/lang/Exception"
+            msg = _read_mutf8(emu, args.u64(2))
+            self._pending_exception = f"{owner}: {msg}"
+            self._record("ThrowNew", owner, (msg,), 0)
+            return 0
+        if name == "ExceptionCheck":
+            handled, mocked = self._consult_controller(emu, name, "ExceptionCheck", (), "Boolean")
+            return mocked if handled else (1 if self._pending_exception is not None else 0)
+        if name == "ExceptionClear":
+            self._consult_controller(emu, name, "ExceptionClear", (), "Void")
+            self._pending_exception = None
+            return 0
+        if name == "ExceptionOccurred":
+            handled, mocked = self._consult_controller(emu, name, "ExceptionOccurred", (), "Object")
+            if handled:
+                return mocked
+            if self._pending_exception is None:
+                return 0
+            return self._alloc_handle(_JObj("java/lang/Throwable", self._pending_exception))
+        if name == "AllocObject":
+            cls_obj = self._h2o.get(args.u64(1))
+            owner = cls_obj.value if isinstance(cls_obj, _JObj) and isinstance(cls_obj.value, str) else "java/lang/Object"
+            h = self._alloc_handle(_JObj(owner))
+            self._record("AllocObject", owner, (), h)
+            return h
+        if name in ("NewObject", "NewObjectA", "NewObjectV"):
+            cls_obj = self._h2o.get(args.u64(1))
+            mid_obj = self._h2o.get(args.u64(2))
+            owner = cls_obj.value if isinstance(cls_obj, _JObj) and isinstance(cls_obj.value, str) else "java/lang/Object"
+            sig = mid_obj.sig if isinstance(mid_obj, _JMember) else "()V"
+            call_args = [] if name == "NewObjectV" else self._read_call_args(emu, args, sig, name == "NewObjectA")
+            handled, mocked = self._consult_controller(emu, name, f"{owner}.<init>{sig}", call_args, "Object")
+            if handled:
+                return mocked
+            h = self._alloc_handle(_JObj(owner, None))
+            self._record(name, f"{owner}.<init>{sig}", tuple(call_args), h)
+            return h
+        if name == "GetObjectClass":
+            obj = self._h2o.get(args.u64(1))
+            owner = obj.cls if isinstance(obj, _JObj) else "java/lang/Object"
+            return self._find_class_handle(owner)
+        if name == "IsInstanceOf":
+            obj = self._h2o.get(args.u64(1))
+            cls_obj = self._h2o.get(args.u64(2))
+            target_cls = cls_obj.value if isinstance(cls_obj, _JObj) and isinstance(cls_obj.value, str) else ""
+            if isinstance(obj, _JObj):
+                return 1 if obj.cls == target_cls or target_cls == "java/lang/Object" else 0
+            return 0
+        if name == "IsSameObject":
+            return 1 if args.u64(1) == args.u64(2) else 0
+        return None
+
+    def _jni_array_op(self, emu: EmuContext, args: AbiArgs, name: str) -> Optional[int]:
+        if name == "NewObjectArray":
+            length = max(args.i32(1), 0)
+            init_obj = self._h2o.get(args.u64(3)) if args.u64(3) else None
+            cls_obj = self._h2o.get(args.u64(2))
+            elem_cls = cls_obj.value if isinstance(cls_obj, _JObj) and isinstance(cls_obj.value, str) else "java/lang/Object"
+            return self._alloc_handle(_JObj(f"[L{elem_cls};", [init_obj] * length))
+        if name == "GetObjectArrayElement":
+            arr = self._h2o.get(args.u64(1))
+            idx = args.i32(2)
+            if isinstance(arr, _JObj) and isinstance(arr.value, list) and 0 <= idx < len(arr.value):
+                return self._box_return("Object", arr.value[idx])
+            return 0
+        if name == "SetObjectArrayElement":
+            arr = self._h2o.get(args.u64(1))
+            idx = args.i32(2)
+            if isinstance(arr, _JObj) and isinstance(arr.value, list) and 0 <= idx < len(arr.value):
+                arr.value[idx] = self._h2o.get(args.u64(3))
+            return 0
+        if (name.startswith("Get") and name.endswith("ArrayElements")) or name == "GetPrimitiveArrayCritical":
+            kind = name[3:-13] if name.endswith("ArrayElements") else ""
+            arr = self._h2o.get(args.u64(1))
+            if args.u64(2):
+                emu.memory.write_u8(args.u64(2), 0)
+            if isinstance(arr, _JObj) and isinstance(arr.value, list):
+                if not kind:
+                    rev = {"Z": "Boolean", "B": "Byte", "C": "Char", "S": "Short", "I": "Int", "J": "Long", "F": "Float", "D": "Double"}
+                    kind = rev.get(arr.cls[1:2], "")
+                if kind in ARRAY_ELEM:
+                    _, _, fmt = ARRAY_ELEM[kind]
+                    return self._alloc_heap(struct.pack(f"<{len(arr.value)}{fmt}", *arr.value))
+            return 0
+        if (name.startswith("Release") and name.endswith("ArrayElements")) or name == "ReleasePrimitiveArrayCritical":
+            return 0
+        if name == "GetArrayLength":
+            arr = self._h2o.get(args.u64(1))
+            return len(arr.value) if isinstance(arr, _JObj) and isinstance(arr.value, list) else 0
+        if name.startswith("New") and name.endswith("Array") and name != "NewObjectArray":
+            kind = name[3:-5]
+            length = max(args.i32(1), 0)
+            return self._alloc_handle(_JObj(f"[{ARRAY_ELEM[kind][0]}", [0] * length))
+        if name.startswith("Set") and name.endswith("ArrayRegion"):
+            kind = name[3:-11]
+            arr = self._h2o.get(args.u64(1))
+            start, length, buf = args.i32(2), args.i32(3), args.u64(4)
+            _, esize, fmt = ARRAY_ELEM[kind]
+            if isinstance(arr, _JObj) and isinstance(arr.value, list) and 0 < length < 0x100000 and buf:
+                vals = struct.unpack(f"<{length}{fmt}", emu.memory.read(buf, length * esize))
+                for k, v in enumerate(vals):
+                    if 0 <= start + k < len(arr.value):
+                        arr.value[start + k] = v
+            return 0
+        if name.startswith("Get") and name.endswith("ArrayRegion"):
+            kind = name[3:-11]
+            arr = self._h2o.get(args.u64(1))
+            start, length, buf = args.i32(2), args.i32(3), args.u64(4)
+            _, esize, fmt = ARRAY_ELEM[kind]
+            if isinstance(arr, _JObj) and isinstance(arr.value, list) and 0 < length < 0x100000 and buf:
+                slice_vals = arr.value[max(start, 0):max(start, 0) + length]
+                if slice_vals:
+                    emu.memory.write(buf, struct.pack(f"<{len(slice_vals)}{fmt}", *slice_vals))
+            return 0
+        return None
+
+    def _jni_field_op(self, emu: EmuContext, args: AbiArgs, name: str) -> Optional[int]:
+        if name.startswith("GetStatic") and name.endswith("Field"):
+            fobj = self._h2o.get(args.u64(2))
+            if isinstance(fobj, _JMember):
+                rtype = name[9:-5]
+                tgt = f"{fobj.cls}.{fobj.name}:{fobj.sig}"
+                handled, mocked = self._consult_controller(emu, name, tgt, (), rtype)
+                if handled:
+                    return mocked
+                skey = (fobj.cls, fobj.name, fobj.sig)
+                if skey not in self._statics and self.default_object_placeholders and rtype == "Object":
+                    val: object = _placeholder_obj_for_desc(fobj.sig)
+                    self._statics[skey] = val
+                else:
+                    val = self._statics.get(skey, 0)
+                self._record(name, tgt, (), val)
+                boxed = self._box_return(rtype, val)
+                if self._arch_kind == ArchKind.X86_32 and rtype == "Long":
+                    emu.write_reg("edx", (boxed >> 32) & MASK32)
+                return boxed
+            return 0
+        if name.startswith("SetStatic") and name.endswith("Field"):
+            fobj = self._h2o.get(args.u64(2))
+            if isinstance(fobj, _JMember):
+                ftype = name[9:-5]
+                val = args.i64(3) if ftype == "Long" else (args.f32(3) if ftype == "Float" else (args.f64(3) if ftype == "Double" else (args.i32(3) if ftype != "Object" else self._h2o.get(args.u64(3)))))
+                tgt = f"{fobj.cls}.{fobj.name}:{fobj.sig}"
+                self._consult_controller(emu, name, tgt, (val,), "Void")
+                self._statics[(fobj.cls, fobj.name, fobj.sig)] = val
+                self._record(name, tgt, (val,), None)
+            return 0
+        if name.startswith("Get") and name.endswith("Field") and name != "GetFieldID":
+            obj = self._h2o.get(args.u64(1))
+            fobj = self._h2o.get(args.u64(2))
+            if isinstance(fobj, _JMember):
+                rtype = name[3:-5]
+                tgt = f"{fobj.cls}.{fobj.name}:{fobj.sig}"
+                handled, mocked = self._consult_controller(emu, name, tgt, (obj,), rtype)
+                if handled:
+                    return mocked
+                val = obj.fields.get((fobj.name, fobj.sig), 0) if isinstance(obj, _JObj) else 0
+                self._record(name, tgt, (), val)
+                return self._box_return(rtype, val)
+            return 0
+        if name.startswith("Set") and name.endswith("Field"):
+            obj = self._h2o.get(args.u64(1))
+            fobj = self._h2o.get(args.u64(2))
+            if isinstance(fobj, _JMember):
+                ftype = name[3:-5]
+                val = args.i64(3) if ftype == "Long" else (args.f32(3) if ftype == "Float" else (args.f64(3) if ftype == "Double" else (args.i32(3) if ftype != "Object" else self._h2o.get(args.u64(3)))))
+                tgt = f"{fobj.cls}.{fobj.name}:{fobj.sig}"
+                self._consult_controller(emu, name, tgt, (val,), "Void")
+                if isinstance(obj, _JObj):
+                    obj.fields[(fobj.name, fobj.sig)] = val
+                self._record(name, tgt, (val,), None)
+            return 0
+        return None
+
+    def _jni_call_op(self, emu: EmuContext, args: AbiArgs, name: str) -> int:
+        is_static = name.startswith("CallStatic")
+        is_nonvirtual = name.startswith("CallNonvirtual")
+        prefix_len = 10 if is_static else (14 if is_nonvirtual else 4)
+        is_arr_form = name.endswith("A")
+        is_va_form = name.endswith("V")
+        tail = name[prefix_len:]
+        if is_arr_form or is_va_form:
+            tail = tail[:-1]
+        ret_type = tail[:-6]
+        mid_idx = 3 if is_nonvirtual else 2
+        mid_obj = self._h2o.get(args.u64(mid_idx))
+        if not isinstance(mid_obj, _JMember):
+            return 0
+        call_args = [] if is_nonvirtual else self._read_call_args(emu, args, mid_obj.sig, is_arr_form, is_va_form)
+        key = (mid_obj.cls, mid_obj.name, mid_obj.sig)
+        tgt = f"{mid_obj.cls}.{mid_obj.name}{mid_obj.sig}"
+        handled, mocked = self._consult_controller(emu, name, tgt, call_args, ret_type)
+        if handled:
+            return mocked
+        if self._mode == HostMode.SYMBOLIC:
+            self._record(name, tgt, tuple(call_args), "symbolic")
+            return self._alloc_handle(_JObj("symbolic/Result", key), SymbolicHostObject(self._next_handle, "call_result", mid_obj.cls, mid_obj.name, mid_obj.sig, is_static))
+        stub = self._java_stubs.get(key)
+        if stub is not None:
+            result = stub(call_args)
+        elif self._mini_jvm is not None and self._mini_jvm.has_method(mid_obj.cls, mid_obj.name, mid_obj.sig):
+            params_sig, _ret_desc = parse_jvm_signature(mid_obj.sig)
+            conv_args = [
+                self._to_mini_jvm_value(arg, params_sig[i] if i < len(params_sig) else None)
+                for i, arg in enumerate(call_args)
+            ]
+            recv_raw = None if is_static else self._h2o.get(args.u64(1))
+            recv_vm = None if is_static else self._to_mini_jvm_value(recv_raw)
+            try:
+                raw_res = self._mini_jvm.invoke(mid_obj.cls, mid_obj.name, mid_obj.sig, conv_args, recv=recv_vm)
+            except _MiniJavaThrow as jt:
+                self._pending_exception = f"{jt.cls}: {jt.message}"
+                self._record("mini_jvm_throw", tgt, tuple(call_args), self._pending_exception)
+                return 0
+            if not is_static and isinstance(recv_raw, _JObj) and isinstance(recv_vm, _MiniJObj):
+                for fname, fval in recv_vm.fields.items():
+                    matched_key = next((k for k in recv_raw.fields if k[0] == fname), (fname, ""))
+                    recv_raw.fields[matched_key] = self._from_mini_jvm_value(fval, "Object")
+            result = self._from_mini_jvm_value(raw_res, ret_type)
+        elif self.default_object_placeholders:
+            if mid_obj.name == "loadClass" and call_args and isinstance(call_args[0], _JObj) and isinstance(call_args[0].value, str):
+                return self._find_class_handle(call_args[0].value.replace(".", "/"))
+            if mid_obj.name == "intern" and not is_static:
+                return args.u64(1)
+            if mid_obj.name in ("readLine", "getenv", "getProperty", "getResource", "getResourceAsStream", "getAnnotation", "read", "readAllBytes"):
+                result = -1 if mid_obj.name == "read" and ret_type == "Int" else 0
+            elif ret_type == "Object":
+                _, rdesc = parse_jvm_signature(mid_obj.sig)
+                result = _placeholder_obj_for_desc(rdesc)
+            else:
+                result = 0
+        else:
+            result = 0
+        self._record("host_call", tgt, tuple(call_args), result)
+        boxed = self._box_return(ret_type, result)
+        if self._arch_kind == ArchKind.X86_32 and ret_type == "Long":
+            emu.write_reg("edx", (boxed >> 32) & MASK32)
+        return boxed
+
     def _make_jni_handler(self, name: str) -> Callable[[EmuContext, AbiArgs], int]:
         def _handler(emu: EmuContext, args: AbiArgs) -> int:
-            if name == "GetVersion":
-                return 0x00010008
-            if name == "GetJavaVM":
-                out_ptr = args.u64(1)
-                if out_ptr:
-                    self._write_ptr(emu, out_ptr, self._vm_ptr)
-                return 0
-            if name == "DefineClass":
-                cls_name = _read_mutf8(emu, args.u64(1))
-                buf_ptr = args.u64(3)
-                buf_len = args.i32(4)
-                if buf_ptr and 0 < buf_len < 0x400000:
-                    self.defined_classes[cls_name] = emu.memory.read(buf_ptr, buf_len)
-                h = self._find_class_handle(cls_name)
-                self._record("DefineClass", cls_name, (buf_len,), h)
-                return h
-            if name == "FindClass":
-                cls_name = _read_mutf8(emu, args.u64(1))
-                handled, mocked = self._consult_controller(emu, name, cls_name, (), "Object")
-                if handled:
-                    return mocked
-                h = self._find_class_handle(cls_name)
-                self._record("FindClass", cls_name, (), h)
-                return h
-            if name in ("GetMethodID", "GetStaticMethodID"):
-                cls_obj = self._h2o.get(args.u64(1))
-                mname = _read_mutf8(emu, args.u64(2))
-                msig = _read_mutf8(emu, args.u64(3))
-                owner = cls_obj.value if isinstance(cls_obj, _JObj) and isinstance(cls_obj.value, str) else "unknown"
-                is_static = name == "GetStaticMethodID"
-                if self._jar_index is not None and not self._jar_index.has_method(owner, mname, msig):
-                    self._record("MetadataMiss", f"{owner}.{mname}{msig}", ())
-                mid = self._alloc_handle(
-                    _JMember(owner, mname, msig, is_static),
-                    SymbolicHostObject(self._next_handle, "method", owner, mname, msig, is_static),
-                )
-                self._record(name, f"{owner}.{mname}{msig}", (), mid)
-                return mid
-            if name in ("GetFieldID", "GetStaticFieldID"):
-                cls_obj = self._h2o.get(args.u64(1))
-                fname = _read_mutf8(emu, args.u64(2))
-                fsig = _read_mutf8(emu, args.u64(3))
-                owner = cls_obj.value if isinstance(cls_obj, _JObj) and isinstance(cls_obj.value, str) else "unknown"
-                is_static = name == "GetStaticFieldID"
-                fid = self._alloc_handle(
-                    _JMember(owner, fname, fsig, is_static),
-                    SymbolicHostObject(self._next_handle, "field", owner, fname, fsig, is_static),
-                )
-                self._record(name, f"{owner}.{fname}:{fsig}", (), fid)
-                return fid
-            if name == "NewStringUTF":
-                text = _read_mutf8(emu, args.u64(1))
-                handled, mocked = self._consult_controller(emu, name, text, (), "Object")
-                if handled:
-                    return mocked
-                self.captured_strings.append(text)
-                h = self._alloc_handle(_JObj("java/lang/String", text), SymbolicHostObject(self._next_handle, "string", "java/lang/String", text))
-                self._record("NewStringUTF", text, (), h)
-                return h
-            if name == "NewString":
-                ptr, length = args.u64(1), max(args.i32(2), 0)
-                text = emu.memory.read(ptr, length * 2).decode("utf-16le", errors="replace") if ptr and length > 0 else ""
-                h = self._alloc_handle(_JObj("java/lang/String", text), SymbolicHostObject(self._next_handle, "string", "java/lang/String", text))
-                self._record("NewString", text, (), h)
-                return h
-            if name == "GetStringLength":
-                s_obj = self._h2o.get(args.u64(1))
-                text = s_obj.value if isinstance(s_obj, _JObj) and isinstance(s_obj.value, str) else ""
-                return len(text)
-            if name == "GetStringChars":
-                s_obj = self._h2o.get(args.u64(1))
-                text = s_obj.value if isinstance(s_obj, _JObj) and isinstance(s_obj.value, str) else ""
-                buf = self._alloc_heap(text.encode("utf-16le") + b"\x00\x00")
-                if args.u64(2):
-                    emu.memory.write_u8(args.u64(2), 0)
-                return buf
-            if name in ("ReleaseStringChars", "GetStringRegion", "GetStringUTFRegion", "EnsureLocalCapacity", "PushLocalFrame"):
-                return 0
-            if name == "PopLocalFrame":
-                return args.u64(1)
-            if name == "GetStringUTFChars":
-                s_obj = self._h2o.get(args.u64(1))
-                text = s_obj.value if isinstance(s_obj, _JObj) and isinstance(s_obj.value, str) else ""
-                buf = self._alloc_heap(_encode_mutf8(text) + b"\x00")
-                is_copy = args.u64(2)
-                if is_copy:
-                    emu.memory.write_u8(is_copy, 0)
-                return buf
-            if name == "GetStringUTFLength":
-                s_obj = self._h2o.get(args.u64(1))
-                text = s_obj.value if isinstance(s_obj, _JObj) and isinstance(s_obj.value, str) else ""
-                return len(_encode_mutf8(text))
-            if name == "GetSuperclass":
-                return self._find_class_handle("java/lang/Object")
-            if name == "IsAssignableFrom":
-                return 1
-            if name == "GetObjectRefType":
-                return 1
-            if name in ("FromReflectedMethod", "FromReflectedField", "ToReflectedMethod", "ToReflectedField", "GetModule"):
-                return self._alloc_handle(_JObj("reflect"))
-            if name in ("ReleaseStringUTFChars", "DeleteLocalRef", "DeleteGlobalRef", "DeleteWeakGlobalRef", "MonitorEnter", "MonitorExit"):
-                return 0
-            if name in ("NewGlobalRef", "NewLocalRef", "NewWeakGlobalRef"):
-                return args.u64(1)
-            if name == "NewDirectByteBuffer":
-                addr = args.u64(1)
-                cap = args.i64(2)
-                if not addr or cap < 0:
-                    return 0
-                h = self._alloc_handle(_JObj("java/nio/DirectByteBuffer", (addr, cap)))
-                self._record("NewDirectByteBuffer", f"{addr:#x}", (cap,), h)
-                return h
-            if name == "GetDirectBufferAddress":
-                h = args.u64(1)
-                obj = self._h2o.get(h)
-                addr = int(obj.value[0]) if isinstance(obj, _JObj) and isinstance(obj.value, tuple) and len(obj.value) == 2 else 0
-                self._record("GetDirectBufferAddress", f"{h:#x}", (), addr)
-                return addr
-            if name == "GetDirectBufferCapacity":
-                h = args.u64(1)
-                obj = self._h2o.get(h)
-                cap = int(obj.value[1]) if isinstance(obj, _JObj) and isinstance(obj.value, tuple) and len(obj.value) == 2 else -1
-                self._record("GetDirectBufferCapacity", f"{h:#x}", (), cap)
-                return cap
-            if name == "RegisterNatives":
-                cls_obj = self._h2o.get(args.u64(1))
-                owner = cls_obj.value if isinstance(cls_obj, _JObj) and isinstance(cls_obj.value, str) else "unknown"
-                methods_ptr = args.u64(2)
-                count = args.i32(3)
-                stride = self._ptr_size * 3
-                for idx in range(max(count, 0)):
-                    base = methods_ptr + idx * stride
-                    n_ptr = self._read_ptr(emu, base)
-                    s_ptr = self._read_ptr(emu, base + self._ptr_size)
-                    f_ptr = self._read_ptr(emu, base + self._ptr_size * 2)
-                    mname = _read_mutf8(emu, n_ptr)
-                    msig = _read_mutf8(emu, s_ptr)
-                    is_static = False
-                    if self._jar_index is not None:
-                        cm = self._jar_index.get_class(owner)
-                        if cm and (mname, msig) in cm.methods:
-                            is_static = bool(cm.methods[(mname, msig)] & 0x0008)
-                    binding = JniBinding(f_ptr, owner, mname, msig, is_static, "RegisterNatives")
-                    self._bindings.append(binding)
-                    self._record("RegisterNatives", f"{owner}.{mname}{msig}", (f_ptr,), 0)
-                return 0
-            if name == "Throw":
-                t_obj = self._h2o.get(args.u64(1))
-                owner = t_obj.cls if isinstance(t_obj, _JObj) else "java/lang/Throwable"
-                self._pending_exception = f"{owner}: thrown"
-                self._record("Throw", owner, (), 0)
-                return 0
-            if name == "ThrowNew":
-                cls_obj = self._h2o.get(args.u64(1))
-                owner = cls_obj.value if isinstance(cls_obj, _JObj) and isinstance(cls_obj.value, str) else "java/lang/Exception"
-                msg = _read_mutf8(emu, args.u64(2))
-                self._pending_exception = f"{owner}: {msg}"
-                self._record("ThrowNew", owner, (msg,), 0)
-                return 0
-            if name == "ExceptionCheck":
-                handled, mocked = self._consult_controller(emu, name, "ExceptionCheck", (), "Boolean")
-                if handled:
-                    return mocked
-                return 1 if self._pending_exception is not None else 0
-            if name == "ExceptionClear":
-                self._consult_controller(emu, name, "ExceptionClear", (), "Void")
-                self._pending_exception = None
-                return 0
-            if name == "ExceptionOccurred":
-                handled, mocked = self._consult_controller(emu, name, "ExceptionOccurred", (), "Object")
-                if handled:
-                    return mocked
-                if self._pending_exception is None:
-                    return 0
-                return self._alloc_handle(_JObj("java/lang/Throwable", self._pending_exception))
-            if name == "AllocObject":
-                cls_obj = self._h2o.get(args.u64(1))
-                owner = cls_obj.value if isinstance(cls_obj, _JObj) and isinstance(cls_obj.value, str) else "java/lang/Object"
-                h = self._alloc_handle(_JObj(owner))
-                self._record("AllocObject", owner, (), h)
-                return h
-            if name in ("NewObject", "NewObjectA", "NewObjectV"):
-                cls_obj = self._h2o.get(args.u64(1))
-                mid_obj = self._h2o.get(args.u64(2))
-                owner = cls_obj.value if isinstance(cls_obj, _JObj) and isinstance(cls_obj.value, str) else "java/lang/Object"
-                sig = mid_obj.sig if isinstance(mid_obj, _JMember) else "()V"
-                call_args = [] if name == "NewObjectV" else self._read_call_args(emu, args, sig, name == "NewObjectA")
-                handled, mocked = self._consult_controller(emu, name, f"{owner}.<init>{sig}", call_args, "Object")
-                if handled:
-                    return mocked
-                h = self._alloc_handle(_JObj(owner, None))
-                self._record(name, f"{owner}.<init>{sig}", tuple(call_args), h)
-                return h
-            if name == "GetObjectClass":
-                obj = self._h2o.get(args.u64(1))
-                owner = obj.cls if isinstance(obj, _JObj) else "java/lang/Object"
-                return self._find_class_handle(owner)
-            if name == "IsInstanceOf":
-                obj = self._h2o.get(args.u64(1))
-                cls_obj = self._h2o.get(args.u64(2))
-                target_cls = cls_obj.value if isinstance(cls_obj, _JObj) and isinstance(cls_obj.value, str) else ""
-                if isinstance(obj, _JObj):
-                    return 1 if obj.cls == target_cls or target_cls == "java/lang/Object" else 0
-                return 0
-            if name == "IsSameObject":
-                return 1 if args.u64(1) == args.u64(2) else 0
-            if name == "NewObjectArray":
-                length = max(args.i32(1), 0)
-                init_obj = self._h2o.get(args.u64(3)) if args.u64(3) else None
-                cls_obj = self._h2o.get(args.u64(2))
-                elem_cls = cls_obj.value if isinstance(cls_obj, _JObj) and isinstance(cls_obj.value, str) else "java/lang/Object"
-                return self._alloc_handle(_JObj(f"[L{elem_cls};", [init_obj] * length))
-            if name == "GetObjectArrayElement":
-                arr = self._h2o.get(args.u64(1))
-                idx = args.i32(2)
-                if isinstance(arr, _JObj) and isinstance(arr.value, list) and 0 <= idx < len(arr.value):
-                    elem = arr.value[idx]
-                    return self._box_return("Object", elem)
-                return 0
-            if name == "SetObjectArrayElement":
-                arr = self._h2o.get(args.u64(1))
-                idx = args.i32(2)
-                if isinstance(arr, _JObj) and isinstance(arr.value, list) and 0 <= idx < len(arr.value):
-                    arr.value[idx] = self._h2o.get(args.u64(3))
-                return 0
-            if (name.startswith("Get") and name.endswith("ArrayElements")) or name == "GetPrimitiveArrayCritical":
-                kind = name[3:-13] if name.endswith("ArrayElements") else ""
-                arr = self._h2o.get(args.u64(1))
-                if args.u64(2):
-                    emu.memory.write_u8(args.u64(2), 0)
-                if isinstance(arr, _JObj) and isinstance(arr.value, list):
-                    if not kind:
-                        rev = {"Z": "Boolean", "B": "Byte", "C": "Char", "S": "Short", "I": "Int", "J": "Long", "F": "Float", "D": "Double"}
-                        kind = rev.get(arr.cls[1:2], "")
-                    if kind in ARRAY_ELEM:
-                        _, _, fmt = ARRAY_ELEM[kind]
-                        return self._alloc_heap(struct.pack(f"<{len(arr.value)}{fmt}", *arr.value))
-                return 0
-            if (name.startswith("Release") and name.endswith("ArrayElements")) or name == "ReleasePrimitiveArrayCritical":
-                return 0
-            if name == "GetArrayLength":
-                arr = self._h2o.get(args.u64(1))
-                return len(arr.value) if isinstance(arr, _JObj) and isinstance(arr.value, list) else 0
-            if name.startswith("New") and name.endswith("Array") and name != "NewObjectArray":
-                kind = name[3:-5]
-                length = max(args.i32(1), 0)
-                return self._alloc_handle(_JObj(f"[{ARRAY_ELEM[kind][0]}", [0] * length))
-            if name.startswith("Set") and name.endswith("ArrayRegion"):
-                kind = name[3:-11]
-                arr = self._h2o.get(args.u64(1))
-                start, length, buf = args.i32(2), args.i32(3), args.u64(4)
-                _, esize, fmt = ARRAY_ELEM[kind]
-                if isinstance(arr, _JObj) and isinstance(arr.value, list) and 0 < length < 0x100000 and buf:
-                    vals = struct.unpack(f"<{length}{fmt}", emu.memory.read(buf, length * esize))
-                    for k, v in enumerate(vals):
-                        if 0 <= start + k < len(arr.value):
-                            arr.value[start + k] = v
-                return 0
-            if name.startswith("Get") and name.endswith("ArrayRegion"):
-                kind = name[3:-11]
-                arr = self._h2o.get(args.u64(1))
-                start, length, buf = args.i32(2), args.i32(3), args.u64(4)
-                _, esize, fmt = ARRAY_ELEM[kind]
-                if isinstance(arr, _JObj) and isinstance(arr.value, list) and 0 < length < 0x100000 and buf:
-                    slice_vals = arr.value[max(start, 0):max(start, 0) + length]
-                    if slice_vals:
-                        emu.memory.write(buf, struct.pack(f"<{len(slice_vals)}{fmt}", *slice_vals))
-                return 0
-            if name.startswith("GetStatic") and name.endswith("Field"):
-                fobj = self._h2o.get(args.u64(2))
-                if isinstance(fobj, _JMember):
-                    rtype = name[9:-5]
-                    tgt = f"{fobj.cls}.{fobj.name}:{fobj.sig}"
-                    handled, mocked = self._consult_controller(emu, name, tgt, (), rtype)
-                    if handled:
-                        return mocked
-                    skey = (fobj.cls, fobj.name, fobj.sig)
-                    if skey not in self._statics and self.default_object_placeholders and rtype == "Object":
-                        val: object = _placeholder_obj_for_desc(fobj.sig)
-                        self._statics[skey] = val
-                    else:
-                        val = self._statics.get(skey, 0)
-                    self._record(name, tgt, (), val)
-                    boxed = self._box_return(rtype, val)
-                    if self._arch_kind == ArchKind.X86_32 and rtype == "Long":
-                        emu.write_reg("edx", (boxed >> 32) & MASK32)
-                    return boxed
-                return 0
-            if name.startswith("SetStatic") and name.endswith("Field"):
-                fobj = self._h2o.get(args.u64(2))
-                if isinstance(fobj, _JMember):
-                    ftype = name[9:-5]
-                    val: object = args.i64(3) if ftype == "Long" else (args.f32(3) if ftype == "Float" else (args.f64(3) if ftype == "Double" else (args.i32(3) if ftype != "Object" else self._h2o.get(args.u64(3)))))
-                    tgt = f"{fobj.cls}.{fobj.name}:{fobj.sig}"
-                    self._consult_controller(emu, name, tgt, (val,), "Void")
-                    self._statics[(fobj.cls, fobj.name, fobj.sig)] = val
-                    self._record(name, tgt, (val,), None)
-                return 0
-            if name.startswith("Get") and name.endswith("Field") and name != "GetFieldID":
-                obj = self._h2o.get(args.u64(1))
-                fobj = self._h2o.get(args.u64(2))
-                if isinstance(fobj, _JMember):
-                    rtype = name[3:-5]
-                    tgt = f"{fobj.cls}.{fobj.name}:{fobj.sig}"
-                    handled, mocked = self._consult_controller(emu, name, tgt, (obj,), rtype)
-                    if handled:
-                        return mocked
-                    val = obj.fields.get((fobj.name, fobj.sig), 0) if isinstance(obj, _JObj) else 0
-                    self._record(name, tgt, (), val)
-                    return self._box_return(rtype, val)
-                return 0
-            if name.startswith("Set") and name.endswith("Field"):
-                obj = self._h2o.get(args.u64(1))
-                fobj = self._h2o.get(args.u64(2))
-                if isinstance(fobj, _JMember):
-                    ftype = name[3:-5]
-                    val = args.i64(3) if ftype == "Long" else (args.f32(3) if ftype == "Float" else (args.f64(3) if ftype == "Double" else (args.i32(3) if ftype != "Object" else self._h2o.get(args.u64(3)))))
-                    tgt = f"{fobj.cls}.{fobj.name}:{fobj.sig}"
-                    self._consult_controller(emu, name, tgt, (val,), "Void")
-                    if isinstance(obj, _JObj):
-                        obj.fields[(fobj.name, fobj.sig)] = val
-                    self._record(name, tgt, (val,), None)
-                return 0
+            for dispatcher in (
+                self._jni_lookup_op,
+                self._jni_string_buffer_op,
+                self._jni_ref_exc_obj_op,
+                self._jni_array_op,
+                self._jni_field_op,
+            ):
+                res = dispatcher(emu, args, name)
+                if res is not None:
+                    return res
             if (name.startswith("CallStatic") or name.startswith("CallNonvirtual") or name.startswith("Call")) and ("Method" in name):
-                is_static = name.startswith("CallStatic")
-                is_nonvirtual = name.startswith("CallNonvirtual")
-                prefix_len = 10 if is_static else (14 if is_nonvirtual else 4)
-                is_arr_form = name.endswith("A")
-                is_va_form = name.endswith("V")
-                tail = name[prefix_len:]
-                if is_arr_form or is_va_form:
-                    tail = tail[:-1]
-                ret_type = tail[:-6]
-                mid_idx = 3 if is_nonvirtual else 2
-                mid_obj = self._h2o.get(args.u64(mid_idx))
-                if isinstance(mid_obj, _JMember):
-                    call_args = [] if is_nonvirtual else self._read_call_args(emu, args, mid_obj.sig, is_arr_form, is_va_form)
-                    key = (mid_obj.cls, mid_obj.name, mid_obj.sig)
-                    tgt = f"{mid_obj.cls}.{mid_obj.name}{mid_obj.sig}"
-                    handled, mocked = self._consult_controller(emu, name, tgt, call_args, ret_type)
-                    if handled:
-                        return mocked
-                    if self._mode == HostMode.SYMBOLIC:
-                        self._record(name, tgt, tuple(call_args), "symbolic")
-                        return self._alloc_handle(_JObj("symbolic/Result", key), SymbolicHostObject(self._next_handle, "call_result", mid_obj.cls, mid_obj.name, mid_obj.sig, is_static))
-                    stub = self._java_stubs.get(key)
-                    if stub is not None:
-                        result = stub(call_args)
-                    elif self._mini_jvm is not None and self._mini_jvm.has_method(mid_obj.cls, mid_obj.name, mid_obj.sig):
-                        params_sig, _ret_desc = parse_jvm_signature(mid_obj.sig)
-                        conv_args = [
-                            self._to_mini_jvm_value(arg, params_sig[i] if i < len(params_sig) else None)
-                            for i, arg in enumerate(call_args)
-                        ]
-                        recv_raw = None if is_static else self._h2o.get(args.u64(1))
-                        recv_vm = None if is_static else self._to_mini_jvm_value(recv_raw)
-                        try:
-                            raw_res = self._mini_jvm.invoke(mid_obj.cls, mid_obj.name, mid_obj.sig, conv_args, recv=recv_vm)
-                        except _MiniJavaThrow as jt:
-                            self._pending_exception = f"{jt.cls}: {jt.message}"
-                            self._record("mini_jvm_throw", tgt, tuple(call_args), self._pending_exception)
-                            return 0
-                        if not is_static and isinstance(recv_raw, _JObj) and isinstance(recv_vm, _MiniJObj):
-                            for fname, fval in recv_vm.fields.items():
-                                matched_key = next((k for k in recv_raw.fields if k[0] == fname), (fname, ""))
-                                recv_raw.fields[matched_key] = self._from_mini_jvm_value(fval, "Object")
-                        result = self._from_mini_jvm_value(raw_res, ret_type)
-                    elif self.default_object_placeholders:
-                        if mid_obj.name == "loadClass" and call_args and isinstance(call_args[0], _JObj) and isinstance(call_args[0].value, str):
-                            return self._find_class_handle(call_args[0].value.replace(".", "/"))
-                        if mid_obj.name == "intern" and not is_static:
-                            return args.u64(1)
-                        if mid_obj.name in ("readLine", "getenv", "getProperty", "getResource", "getResourceAsStream", "getAnnotation", "read", "readAllBytes"):
-                            result = -1 if mid_obj.name == "read" and ret_type == "Int" else 0
-                        elif ret_type == "Object":
-                            _, rdesc = parse_jvm_signature(mid_obj.sig)
-                            result = _placeholder_obj_for_desc(rdesc)
-                        else:
-                            result = 0
-                    else:
-                        result = 0
-                    self._record("host_call", tgt, tuple(call_args), result)
-                    boxed = self._box_return(ret_type, result)
-                    if self._arch_kind == ArchKind.X86_32 and ret_type == "Long":
-                        emu.write_reg("edx", (boxed >> 32) & MASK32)
-                    return boxed
-                return 0
+                return self._jni_call_op(emu, args, name)
             return 0
         return _handler
 

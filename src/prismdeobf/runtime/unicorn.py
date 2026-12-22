@@ -236,9 +236,10 @@ class EmuContextImpl:
         self._hook_handles: dict[int, int] = {}
         self._next_hook_handle = 1
 
-        # 按需脏页追踪钩子（仅在首次 save_snapshot 后挂载，常态模拟零写钩子开销）
+        # 按需脏页追踪钩子（仅在首次 save_snapshot 后挂载，release_snapshot 后卸载恢复零开销）
         self._dirty_hook_handle: Optional[int] = None
         self.memory._on_snapshot_saved = lambda: self.enable_dirty_tracking(True)
+        self.memory._on_snapshot_released = self.clear_dirty_tracking_if_unused
 
         # 精确单地址 xgetbv 钩子（替代全局 UC_HOOK_CODE）
         self._xgetbv_needs_scan = False
@@ -279,6 +280,10 @@ class EmuContextImpl:
         elif not enabled and self._dirty_hook_handle is not None:
             self._uc.hook_del(self._dirty_hook_handle)
             self._dirty_hook_handle = None
+
+    def clear_dirty_tracking_if_unused(self) -> None:
+        if self.memory._active_snapshot is None:
+            self.enable_dirty_tracking(False)
 
     def register_lazy_stack(self, low_va: int, high_va: int, prot: MemProt = MemProt.RW) -> None:
         self._lazy_stacks.append((low_va, high_va, prot))

@@ -11,8 +11,15 @@ readme = "README.md"
 dependencies = [
     "unicorn>=2.0",
     "capstone>=5.0",
-    "keystone-engine>=0.9",
     "pefile>=2023.2",
+]
+
+[project.optional-dependencies]
+yaml = [
+    "PyYAML>=6.0",
+]
+dev = [
+    "keystone-engine>=0.9",
     "PyYAML>=6.0",
 ]
 

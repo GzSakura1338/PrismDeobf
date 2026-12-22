@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+from collections import OrderedDict
 import json
 import re
 import struct
-from typing import Callable, Mapping, Optional, Sequence
+from typing import Callable, Mapping, NamedTuple, Optional, Sequence
+
+import capstone
 
 from prismdeobf.runtime.jni import jni_function_names
 
@@ -12,6 +15,14 @@ from . import sym_core as sym
 _JNI_NAMES: tuple[str, ...] = tuple(jni_function_names())
 _SLOT_RE = re.compile(r"qword ptr \[(r\w+) \+ (0x[0-9a-f]+)\]")
 _CALL_RE = re.compile(r"^0x([0-9a-f]+)$")
+_LITE_CS = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
+
+
+class _LiteInsn(NamedTuple):
+    address: int
+    size: int
+    mnemonic: str
+    op_str: str
 
 
 class NativeImageView:
@@ -31,6 +42,9 @@ class NativeImageView:
         self.image_base = image_base
         self.exports: dict[int, str] = dict(exports or {})
         self.rodata_ranges: tuple[tuple[int, int], ...] = tuple(rodata_ranges)
+        self._disasm_cache: OrderedDict[int, tuple[_LiteInsn, ...]] = OrderedDict()
+        self._disasm_cache_max = 128
+        self._code_cache: dict[int, bytes] = {}
 
     @classmethod
     def from_session(cls, session) -> NativeImageView:
@@ -83,17 +97,38 @@ class NativeImageView:
         return self._reader(rva, size)
 
     def code(self, rva: int) -> bytes:
+        cached = self._code_cache.get(rva)
+        if cached is not None:
+            return cached
         end = self.funcs.get(rva)
         if end is None or end <= rva:
             return b""
-        return self._reader(rva, end - rva)
+        data = self._reader(rva, end - rva)
+        if len(data) <= 0x40000:
+            self._code_cache[rva] = data
+        return data
+
+    def disasm_func(self, rva: int) -> tuple[_LiteInsn, ...]:
+        cached = self._disasm_cache.get(rva)
+        if cached is not None:
+            self._disasm_cache.move_to_end(rva)
+            return cached
+        raw = self.code(rva)
+        if not raw:
+            return ()
+        insns = tuple(_LiteInsn(addr, sz, mn, op) for addr, sz, mn, op in _LITE_CS.disasm_lite(raw, rva))
+        if len(raw) <= 0x10000:
+            self._disasm_cache[rva] = insns
+            if len(self._disasm_cache) > self._disasm_cache_max:
+                self._disasm_cache.popitem(last=False)
+        return insns
 
 
 def jni_slots(img: NativeImageView, rva: int) -> list[str]:
     if rva not in img.funcs:
         return []
     out: list[str] = []
-    for ins in sym.cs.disasm(img.code(rva), rva):
+    for ins in img.disasm_func(rva):
         if ins.mnemonic in ("mov", "call", "jmp"):
             m = _SLOT_RE.search(ins.op_str)
             if m and m.group(1) == "rax":
@@ -107,7 +142,7 @@ def callees(img: NativeImageView, rva: int) -> list[int]:
     if rva not in img.funcs:
         return []
     out: list[int] = []
-    for ins in sym.cs.disasm(img.code(rva), rva):
+    for ins in img.disasm_func(rva):
         if ins.mnemonic == "call":
             m = _CALL_RE.match(ins.op_str)
             if m:
@@ -116,11 +151,11 @@ def callees(img: NativeImageView, rva: int) -> list[int]:
 
 
 def _is_deref_helper(img: NativeImageView, rva: int) -> bool:
-    """识别纯指针解引用辅助函数：mov rax, [arg0]; ret（如 Skidonion 的 jvalue 读取包装）。"""
+    """识别纯指针解引用辅助函数：mov rax, [arg0]; ret（如 jvalue 读取包装）。"""
     code = img.code(rva)
     if not (4 <= len(code) <= 32):
         return False
-    insns = list(sym.cs.disasm(code, rva))
+    insns = img.disasm_func(rva)
     if not insns or insns[-1].mnemonic != "ret":
         return False
     deref_rcx = False
@@ -145,7 +180,7 @@ def _is_swap_helper(img: NativeImageView, rva: int) -> bool:
     code = img.code(rva)
     if not (24 <= len(code) <= 220):
         return False
-    insns = list(sym.cs.disasm(code, rva))
+    insns = img.disasm_func(rva)
     indirect_loads = 0
     indirect_stores = 0
     uses_rcx = False
@@ -321,7 +356,7 @@ def classify_helpers_structural(img: NativeImageView, target_rvas: Sequence[int]
                     kinds[rva] = ["chrono_now"]
                     continue
                 if len(uniq_cals) == 1 and uniq_cals[0] in img.funcs and not _slots(uniq_cals[0]):
-                    sub_insns = list(sym.cs.disasm(img.code(uniq_cals[0]), uniq_cals[0]))
+                    sub_insns = img.disasm_func(uniq_cals[0])
                     has_idiv = any(i.mnemonic == "idiv" for i in sub_insns)
                     has_1000 = any(i.mnemonic == "mov" and i.op_str.endswith(", 0x3e8") for i in sub_insns)
                     if has_idiv and has_1000:
@@ -329,7 +364,7 @@ def classify_helpers_structural(img: NativeImageView, target_rvas: Sequence[int]
                         continue
                 # fmod / fmodf
                 if not uniq_cals and 120 <= sz <= 600:
-                    fn_insns = list(sym.cs.disasm(code_b, rva))
+                    fn_insns = img.disasm_func(rva)
                     mns = {i.mnemonic for i in fn_insns}
                     ops_all = [i.op_str for i in fn_insns]
                     if "ucomisd" in mns and any("0x7ff" in o for o in ops_all):
@@ -346,7 +381,7 @@ def classify_helpers_structural(img: NativeImageView, target_rvas: Sequence[int]
 
             # __cxa_guard_abort：紧跟释放守卫，无 JNI，将 [rsi+1] 置 0
             if sz <= 200 and not cset:
-                insns = list(sym.cs.disasm(img.code(rva), rva))
+                insns = img.disasm_func(rva)
                 if any(ins.mnemonic == "mov" and re.match(r"byte ptr \[r\w+ \+ 1\], 0$", ins.op_str) for ins in insns):
                     kinds[rva] = ["exit", "guard_abort"]
                     continue

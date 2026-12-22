@@ -286,7 +286,7 @@ public class Driver {
             self.assertEqual(lift_info["unknown_syms"], {})
 
             out_jar = tdir / "out.jar"
-            pr = patch_jar_with_bundle(src_jar, bundle_path, out_jar)
+            pr = patch_jar_with_bundle(src_jar, bundle_path, out_jar, strip_prefix="moe/nikaidoushinku/OO0OOoO00o/")
             self.assertTrue(pr.succeeded, msg=pr.stdout + "\n" + pr.stderr)
             self.assertIn("移除Sekai条目=", pr.stdout)
             self.assertIn("移除$sekaiLoader=1", pr.stdout)

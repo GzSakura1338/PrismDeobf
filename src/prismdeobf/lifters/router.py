@@ -38,10 +38,17 @@ class AdaptiveLifterRouter:
         if auto_score:
             candidates = sorted(candidates, key=lambda s: s.score_suitability(session, fn), reverse=True)
 
+        _SHARED_CFG_STRATEGIES = frozenset({"stackframe-jvalue", "ssa-sym", "regweb-unroll"})
+        cfg_engine_failed = False
         attempts: list[tuple[str, bool, str]] = []
         for strat in candidates:
+            if cfg_engine_failed and strat.strategy_id in _SHARED_CFG_STRATEGIES:
+                attempts.append((strat.strategy_id, False, "跳过重复失败的共享 CFG 提升引擎"))
+                continue
             outcome = strat.lift(session, fn, cfg)
             attempts.append((strat.strategy_id, outcome.succeeded, outcome.reason))
+            if not outcome.succeeded and strat.strategy_id in _SHARED_CFG_STRATEGIES:
+                cfg_engine_failed = True
             if outcome.succeeded and outcome.ir_function is not None:
                 fn.ir_module = outcome.ir_function
                 fn.lifted_strategy = strat.strategy_id

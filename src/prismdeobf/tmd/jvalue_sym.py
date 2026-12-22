@@ -523,7 +523,7 @@ def collect_lazy_calls(
                         txt = raw[:nul].decode("ascii", errors="strict")
                         if all(32 <= ord(ch) < 127 for ch in txt):
                             str_hints.append(txt)
-                except Exception:
+                except (UnicodeDecodeError, ValueError, KeyError, IndexError):
                     pass
         if str_hints:
             if info.kind == "lazy_class":

@@ -20,9 +20,6 @@ import org.objectweb.asm.tree.MethodNode;
 import org.objectweb.asm.tree.TryCatchBlockNode;
 import org.objectweb.asm.tree.TypeInsnNode;
 import org.objectweb.asm.tree.VarInsnNode;
-import org.objectweb.asm.tree.analysis.Analyzer;
-import org.objectweb.asm.tree.analysis.BasicValue;
-import org.objectweb.asm.tree.analysis.BasicVerifier;
 
 import java.io.BufferedReader;
 import java.io.FileOutputStream;
@@ -43,7 +40,6 @@ import java.util.jar.JarFile;
 import java.util.jar.JarOutputStream;
 
 public final class SekaiJarPatcher {
-    private static final String DEFAULT_SEKAI_PREFIX = "moe/nikaidoushinku/OO0OOoO00o/";
     private static final Map<String, Integer> INSN_OPS = new HashMap<>();
     private static final Map<String, Integer> INT_OPS = new HashMap<>();
     private static final Map<String, Integer> VAR_OPS = new HashMap<>();
@@ -203,264 +199,7 @@ public final class SekaiJarPatcher {
         JUMP_OPS.put("IFNONNULL", Opcodes.IFNONNULL);
     }
 
-    private static final class Hierarchy {
-        private final Map<String, ClassNode> classes;
-
-        Hierarchy(Map<String, ClassNode> classes) {
-            this.classes = classes;
-        }
-
-        boolean isInterface(String internalName) {
-            if (internalName.startsWith("[")) {
-                return false;
-            }
-            ClassNode cn = classes.get(internalName);
-            if (cn != null) {
-                return (cn.access & Opcodes.ACC_INTERFACE) != 0;
-            }
-            try {
-                Class<?> c = Class.forName(internalName.replace('/', '.'), false, null);
-                return c.isInterface();
-            } catch (Throwable ignored) {
-                return false;
-            }
-        }
-
-        private String superOf(String internalName) {
-            if ("java/lang/Object".equals(internalName)) {
-                return null;
-            }
-            if (internalName.startsWith("[")) {
-                return "java/lang/Object";
-            }
-            ClassNode cn = classes.get(internalName);
-            if (cn != null) {
-                return cn.superName;
-            }
-            try {
-                Class<?> c = Class.forName(internalName.replace('/', '.'), false, null);
-                Class<?> sup = c.getSuperclass();
-                return sup == null ? null : sup.getName().replace('.', '/');
-            } catch (Throwable ignored) {
-                return "java/lang/Object";
-            }
-        }
-
-        private List<String> interfacesOf(String internalName) {
-            if (internalName.startsWith("[")) {
-                return List.of("java/lang/Cloneable", "java/io/Serializable");
-            }
-            ClassNode cn = classes.get(internalName);
-            if (cn != null) {
-                return cn.interfaces == null ? List.of() : cn.interfaces;
-            }
-            try {
-                Class<?> c = Class.forName(internalName.replace('/', '.'), false, null);
-                List<String> out = new ArrayList<>();
-                for (Class<?> itf : c.getInterfaces()) {
-                    out.add(itf.getName().replace('.', '/'));
-                }
-                return out;
-            } catch (Throwable ignored) {
-                return List.of();
-            }
-        }
-
-        boolean isAssignableFrom(String target, String sub) {
-            if (target.equals(sub) || "java/lang/Object".equals(target)) {
-                return true;
-            }
-            if (sub.startsWith("[") && target.startsWith("[")) {
-                return sub.equals(target);
-            }
-            Set<String> seen = new HashSet<>();
-            ArrayList<String> stack = new ArrayList<>();
-            stack.add(sub);
-            while (!stack.isEmpty()) {
-                String cur = stack.remove(stack.size() - 1);
-                if (!seen.add(cur)) {
-                    continue;
-                }
-                if (target.equals(cur)) {
-                    return true;
-                }
-                String sup = superOf(cur);
-                if (sup != null) {
-                    stack.add(sup);
-                }
-                stack.addAll(interfacesOf(cur));
-            }
-            return false;
-        }
-
-        String commonSuper(String type1, String type2) {
-            if (type1.equals(type2)) {
-                return type1;
-            }
-            if ("java/lang/Object".equals(type1) || "java/lang/Object".equals(type2)) {
-                return "java/lang/Object";
-            }
-            if (isAssignableFrom(type1, type2)) {
-                return type1;
-            }
-            if (isAssignableFrom(type2, type1)) {
-                return type2;
-            }
-            if (isInterface(type1) || isInterface(type2)) {
-                return "java/lang/Object";
-            }
-            String cur = type1;
-            while (cur != null) {
-                cur = superOf(cur);
-                if (cur == null) {
-                    return "java/lang/Object";
-                }
-                if (isAssignableFrom(cur, type2)) {
-                    return cur;
-                }
-            }
-            return "java/lang/Object";
-        }
-    }
-
-    private static final class JarAwareClassWriter extends ClassWriter {
-        private final Hierarchy h;
-
-        JarAwareClassWriter(int flags, Hierarchy h) {
-            super(flags);
-            this.h = h;
-        }
-
-        @Override
-        protected String getCommonSuperClass(String type1, String type2) {
-            return h.commonSuper(type1, type2);
-        }
-    }
-
-    private static final class JsonParser {
-        private final String s;
-        private int i;
-
-        JsonParser(String s) {
-            this.s = s;
-        }
-
-        Object parse() {
-            skipWs();
-            Object v = parseValue();
-            skipWs();
-            return v;
-        }
-
-        private void skipWs() {
-            while (i < s.length()) {
-                char c = s.charAt(i);
-                if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
-                    i++;
-                } else {
-                    break;
-                }
-            }
-        }
-
-        private Object parseValue() {
-            skipWs();
-            char c = s.charAt(i);
-            if (c == '{') return parseObj();
-            if (c == '[') return parseArr();
-            if (c == '"') return parseStr();
-            if (c == 't') { i += 4; return Boolean.TRUE; }
-            if (c == 'f') { i += 5; return Boolean.FALSE; }
-            if (c == 'n') { i += 4; return null; }
-            return parseNum();
-        }
-
-        private Map<String, Object> parseObj() {
-            i++;
-            Map<String, Object> m = new HashMap<>();
-            skipWs();
-            if (s.charAt(i) == '}') { i++; return m; }
-            while (true) {
-                skipWs();
-                String k = parseStr();
-                skipWs();
-                if (s.charAt(i) != ':') throw new IllegalStateException("Expected ':' at " + i);
-                i++;
-                Object v = parseValue();
-                m.put(k, v);
-                skipWs();
-                char c = s.charAt(i++);
-                if (c == '}') return m;
-                if (c != ',') throw new IllegalStateException("Expected ',' or '}' at " + (i - 1));
-            }
-        }
-
-        private List<Object> parseArr() {
-            i++;
-            List<Object> l = new ArrayList<>();
-            skipWs();
-            if (s.charAt(i) == ']') { i++; return l; }
-            while (true) {
-                l.add(parseValue());
-                skipWs();
-                char c = s.charAt(i++);
-                if (c == ']') return l;
-                if (c != ',') throw new IllegalStateException("Expected ',' or ']' at " + (i - 1));
-            }
-        }
-
-        private String parseStr() {
-            i++;
-            StringBuilder sb = new StringBuilder();
-            while (i < s.length()) {
-                char c = s.charAt(i++);
-                if (c == '"') return sb.toString();
-                if (c == '\\') {
-                    char e = s.charAt(i++);
-                    switch (e) {
-                        case '"' -> sb.append('"');
-                        case '\\' -> sb.append('\\');
-                        case '/' -> sb.append('/');
-                        case 'b' -> sb.append('\b');
-                        case 'f' -> sb.append('\f');
-                        case 'n' -> sb.append('\n');
-                        case 'r' -> sb.append('\r');
-                        case 't' -> sb.append('\t');
-                        case 'u' -> {
-                            int cp = Integer.parseInt(s.substring(i, i + 4), 16);
-                            i += 4;
-                            sb.append((char) cp);
-                        }
-                        default -> throw new IllegalStateException("Bad escape: \\" + e);
-                    }
-                } else {
-                    sb.append(c);
-                }
-            }
-            throw new IllegalStateException("Unterminated string");
-        }
-
-        private Object parseNum() {
-            int start = i;
-            boolean isFloat = false;
-            if (s.charAt(i) == '-') i++;
-            while (i < s.length()) {
-                char c = s.charAt(i);
-                if (c >= '0' && c <= '9') {
-                    i++;
-                } else if (c == '.' || c == 'e' || c == 'E' || c == '+' || c == '-') {
-                    isFloat = true;
-                    i++;
-                } else {
-                    break;
-                }
-            }
-            String num = s.substring(start, i);
-            return isFloat ? Double.parseDouble(num) : Long.parseLong(num);
-        }
-    }
-
-    private static Object decodeTypedConst(Map<String, Object> m, Hierarchy h) {
+    private static Object decodeTypedConst(Map<String, Object> m, ClassHierarchy h) {
         String t = (String) m.get("t");
         return switch (t) {
             case "I" -> Integer.valueOf(((Number) m.get("v")).intValue());
@@ -485,7 +224,7 @@ public final class SekaiJarPatcher {
     }
 
     @SuppressWarnings("unchecked")
-    private static void applyMethodBundle(MethodNode mn, Map<String, Object> spec, Hierarchy h) {
+    private static void applyMethodBundle(MethodNode mn, Map<String, Object> spec, ClassHierarchy h) {
         mn.access &= ~Opcodes.ACC_NATIVE;
         mn.instructions = new InsnList();
         mn.tryCatchBlocks = new ArrayList<>();
@@ -615,7 +354,7 @@ public final class SekaiJarPatcher {
         Path srcJar = null;
         Path bundlePath = null;
         Path outJar = null;
-        String stripPrefix = DEFAULT_SEKAI_PREFIX;
+        String stripPrefix = "";
         boolean keepLoader = false;
         boolean allowRemainingNative = false;
 
@@ -673,7 +412,7 @@ public final class SekaiJarPatcher {
             }
         }
 
-        Hierarchy h = new Hierarchy(classMap);
+        ClassHierarchy h = new ClassHierarchy(classMap);
         int removedLoaders = 0;
         int cleanedClinits = 0;
         if (!keepLoader) {
@@ -696,7 +435,7 @@ public final class SekaiJarPatcher {
             String line;
             while ((line = br.readLine()) != null) {
                 if (line.isBlank()) continue;
-                Map<String, Object> spec = (Map<String, Object>) new JsonParser(line).parse();
+                Map<String, Object> spec = (Map<String, Object>) MiniJson.parse(line);
                 String owner = (String) spec.get("owner");
                 String mname = (String) spec.get("name");
                 String mdesc = (String) spec.get("desc");
@@ -742,7 +481,7 @@ public final class SekaiJarPatcher {
                 }
                 byte[] outBytes;
                 try {
-                    JarAwareClassWriter cw = new JarAwareClassWriter(ClassWriter.COMPUTE_FRAMES | ClassWriter.COMPUTE_MAXS, h);
+                    ClassHierarchy.JarAwareClassWriter cw = new ClassHierarchy.JarAwareClassWriter(ClassWriter.COMPUTE_FRAMES | ClassWriter.COMPUTE_MAXS, h);
                     cn.accept(cw);
                     outBytes = cw.toByteArray();
                 } catch (Throwable ex) {
@@ -751,16 +490,11 @@ public final class SekaiJarPatcher {
                     continue;
                 }
                 if (touchedClasses.contains(cn.name)) {
-                    ClassNode checkCn = new ClassNode();
-                    new ClassReader(outBytes).accept(checkCn, 0);
-                    for (MethodNode cmn : checkCn.methods) {
-                        try {
-                            new Analyzer<BasicValue>(new BasicVerifier()).analyze(checkCn.name, cmn);
-                            verifyPass++;
-                        } catch (Throwable ex) {
-                            verifyFail++;
-                            System.out.println("VERIFY_FAIL " + checkCn.name + "." + cmn.name + cmn.desc + ": " + ex.getMessage());
-                        }
+                    List<String> errs = new ArrayList<>();
+                    verifyPass += ClassHierarchy.verifyClassMethods(outBytes, errs);
+                    verifyFail += errs.size();
+                    for (String e : errs) {
+                        System.out.println("VERIFY_FAIL " + e);
                     }
                 }
                 JarEntry je = new JarEntry(cn.name + ".class");

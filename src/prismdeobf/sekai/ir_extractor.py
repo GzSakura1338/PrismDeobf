@@ -745,6 +745,24 @@ _SSE_CMP_RE = _re.compile(r"^cmp(eq|lt|le|unord|neq|nlt|nle|ord)(sd|ss)$")
 _RIP_DISP_RE = _re.compile(r"\[rip ([+-]) (0x[0-9a-fA-F]+|[0-9]+)\]")
 
 
+_ONE_INSN_CACHE: dict[tuple[int, bytes], object] = {}
+
+
+def _cached_disasm_one(cs: capstone.Cs, dump: bytes, va: int, image_base: int) -> object:
+    off = va - image_base
+    if not (0 <= off < len(dump) - 15):
+        return None
+    raw = dump[off : off + 15]
+    key = (va, raw)
+    if key in _ONE_INSN_CACHE:
+        return _ONE_INSN_CACHE[key]
+    if len(_ONE_INSN_CACHE) > 8192:
+        _ONE_INSN_CACHE.clear()
+    ins = next(cs.disasm(raw, va), None)
+    _ONE_INSN_CACHE[key] = ins
+    return ins
+
+
 def _decode_uvt_sse_cmp(
     cs: capstone.Cs,
     dump: bytes,
@@ -755,10 +773,7 @@ def _decode_uvt_sse_cmp(
     lo, hi = layout.uvt_trampoline_range
     if not (lo <= va < hi):
         return None
-    off = va - layout.image_base
-    if not (0 <= off < len(dump) - 15):
-        return None
-    ins = next(cs.disasm(dump[off : off + 15], va), None)
+    ins = _cached_disasm_one(cs, dump, va, layout.image_base)
     if ins is None:
         return None
     m = _SSE_CMP_RE.match(ins.mnemonic)
@@ -828,10 +843,7 @@ def _decode_cmpxchg_store(
     lo, hi = layout.uvt_trampoline_range
     if not (lo <= va < hi):
         return None
-    off = va - layout.image_base
-    if not (0 <= off < len(dump) - 15):
-        return None
-    ins = next(cs.disasm(dump[off : off + 15], va), None)
+    ins = _cached_disasm_one(cs, dump, va, layout.image_base)
     if ins is None or ins.mnemonic != "lock cmpxchg":
         return None
     parts = ins.op_str.split(",")
@@ -1505,7 +1517,7 @@ def extract_method_ir(mem: uf.StaticMemory, cs: capstone.Cs, vm: VmSpec, binding
 
     sem_blocks: list[dict[str, object]] = []
     seen_entries: dict[tuple[int, int, bool], list[tuple[tuple, int, JState]]] = {}
-    worklist: list[int] = []
+    worklist: collections.deque[int] = collections.deque()
     call_seq = 0
     errors: list[str] = []
     truncated = False
@@ -1984,7 +1996,7 @@ def extract_method_ir(mem: uf.StaticMemory, cs: capstone.Cs, vm: VmSpec, binding
             truncated = True
             errors.append("wall_timeout")
             break
-        bid = worklist.pop(0)
+        bid = worklist.popleft()
         blk = sem_blocks[bid]
         st = blk["entry_state"].copy()  # type: ignore[union-attr]
         cur_pc = int(str(blk["pc"]), 16)
@@ -2343,9 +2355,9 @@ def extract_method_ir(mem: uf.StaticMemory, cs: capstone.Cs, vm: VmSpec, binding
 
     raw_by_id: dict[int, dict[str, object]] = {int(b["id"]): b for b in raw_blocks}
     reachable_ids: set[int] = set()
-    bfs = [0] if 0 in raw_by_id else []
+    bfs: collections.deque[int] = collections.deque([0] if 0 in raw_by_id else [])
     while bfs:
-        cur = bfs.pop(0)
+        cur = bfs.popleft()
         if cur in reachable_ids or cur not in raw_by_id:
             continue
         reachable_ids.add(cur)

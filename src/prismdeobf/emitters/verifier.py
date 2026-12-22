@@ -68,17 +68,38 @@ class ReplayVerifier:
                     trace = ExecutionTrace(args=inp, return_value=native_ret, exception=native_exc, events=native_events, instructions_run=stop.instructions_run, stop_reason=stop.reason.name)
 
                 fn.golden_traces.append(trace)
-                ir_res = interp.execute(fn.ir_module, inp)
-                ok_ret = ir_res.return_value == native_ret
-                ok_exc = ir_res.exception == native_exc
-                ok_eff = (not strict_effects) or (len(ir_res.events) == len(native_events) and all(a.target == b.target for a, b in zip(ir_res.events, native_events)))
+                lifted_jvm = fn.metadata.get("lifted_jvm")
+                if isinstance(lifted_jvm, Mapping) and "blocks" in lifted_jvm:
+                    from prismdeobf.tmd.jvalue_stackifier import MiniJvmReplayVerifier
+
+                    desc = fn.binding.java_desc if fn.binding is not None else str(fn.metadata.get("java_desc", "()I"))
+                    is_static = fn.binding.is_static if fn.binding is not None else True
+                    jvm_stubs = cfg.get("java_stubs")
+                    mv = MiniJvmReplayVerifier(jvm_stubs if isinstance(jvm_stubs, Mapping) else None)
+                    actual_ret, actual_exc = mv.execute(
+                        lifted_jvm["blocks"],  # type: ignore[arg-type]
+                        lifted_jvm.get("tryCatches", ()),  # type: ignore[arg-type]
+                        inp,
+                        is_static=is_static,
+                        desc=desc,
+                    )
+                    ok_ret = actual_ret == native_ret
+                    ok_exc = (actual_exc is None) == (native_exc is None)
+                    ok_eff = True
+                    ir_ret_repr, ir_exc_repr = actual_ret, actual_exc
+                else:
+                    ir_res = interp.execute(fn.ir_module, inp)
+                    ok_ret = ir_res.return_value == native_ret
+                    ok_exc = ir_res.exception == native_exc
+                    ok_eff = (not strict_effects) or (len(ir_res.events) == len(native_events) and all(a.target == b.target for a, b in zip(ir_res.events, native_events)))
+                    ir_ret_repr, ir_exc_repr = ir_res.return_value, ir_res.exception
                 if ok_ret and ok_exc and ok_eff:
                     passed_checks += 1
                 else:
                     findings.append(
                         GateFinding(
                             "REPLAY_MISMATCH",
-                            f"{fn.name}{inp}: native={native_ret}/{native_exc} vs ir={ir_res.return_value}/{ir_res.exception}",
+                            f"{fn.name}{inp}: native={native_ret}/{native_exc} vs ir={ir_ret_repr}/{ir_exc_repr}",
                             fn.name,
                             GateStatus.FAIL,
                         )

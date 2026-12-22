@@ -16,6 +16,7 @@ from prismdeobf.api.model import BinaryImage
 from prismdeobf.api.sandbox import SandboxService
 from prismdeobf.api.spi import ApiHandler
 
+from .common import CrtMemoryMixin
 from .sandbox_apis import WinSandboxApiBridge
 from .win_exceptions import Win64ExceptionDispatcher
 
@@ -235,9 +236,13 @@ def _load_export_manifest(manifest_path: str | Path) -> tuple[dict[str, list[tup
     return exports, syscalls
 
 
-class Win64PeOsEnv:
+class Win64PeOsEnv(CrtMemoryMixin):
     env_id = "win64-pe"
     supported_arches = frozenset({ArchKind.X86_64})
+    _crt_is_64 = True
+
+    def _crt_alloc(self, emu: EmuContext, size: int, *, zero: bool) -> int:
+        return self._alloc_heap_mem(emu, size, zero=zero)
 
     def __init__(
         self,
@@ -715,12 +720,6 @@ class Win64PeOsEnv:
     def _api_local_alloc(self, emu: EmuContext, args: AbiArgs) -> int:
         return self._alloc_heap_mem(emu, args.u64(1), zero=bool(args.u32(0) & 0x40))
 
-    def _api_malloc(self, emu: EmuContext, args: AbiArgs) -> int:
-        return self._alloc_heap_mem(emu, args.u64(0), zero=False)
-
-    def _api_calloc(self, emu: EmuContext, args: AbiArgs) -> int:
-        return self._alloc_heap_mem(emu, args.u64(0) * args.u64(1), zero=True)
-
     def _api_aligned_malloc(self, emu: EmuContext, args: AbiArgs) -> int:
         return self.alloc_guest_memory(emu, args.u64(0), align=max(args.u64(1), 16), zero=False)
 
@@ -734,18 +733,6 @@ class Win64PeOsEnv:
                 emu.memory.write(addr, emu.memory.read(old_ptr, copy_len))
         return addr
 
-    def _api_memcpy(self, emu: EmuContext, args: AbiArgs) -> int:
-        dst, src, size = args.u64(0), args.u64(1), args.u64(2)
-        if size > 0:
-            emu.memory.write(dst, emu.memory.read(src, size))
-        return dst
-
-    def _api_memset(self, emu: EmuContext, args: AbiArgs) -> int:
-        dst, val, size = args.u64(0), args.u32(1) & 0xFF, args.u64(2)
-        if size > 0:
-            emu.memory.write(dst, bytes((val,)) * size)
-        return dst
-
     def _api_memcmp(self, emu: EmuContext, args: AbiArgs) -> int:
         a = emu.memory.read(args.u64(0), args.u64(2))
         b = emu.memory.read(args.u64(1), args.u64(2))
@@ -758,10 +745,6 @@ class Win64PeOsEnv:
         raw = emu.memory.read(ptr, n)
         idx = raw.find(bytes((ch,)))
         return ptr + idx if idx >= 0 else 0
-
-    def _api_strlen(self, emu: EmuContext, args: AbiArgs) -> int:
-        ptr = args.u64(0)
-        return len(emu.memory.read_cstr(ptr).encode("utf-8")) if ptr else 0
 
     def _api_strcmp(self, emu: EmuContext, args: AbiArgs) -> int:
         a = emu.memory.read_cstr(args.u64(0))
@@ -1293,7 +1276,7 @@ class Win64PeOsEnv:
                             texts.append(emu.memory.read(pbuf, ln).decode("utf-16le", errors="replace"))
                 if texts:
                     msg += " " + " | ".join(texts)
-        except Exception:
+        except (ValueError, UnicodeDecodeError, OSError):
             pass
         self._record_hard_error(emu, "NtRaiseHardError", msg)
         return 0

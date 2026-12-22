@@ -88,7 +88,23 @@ class VmSpec:
         return f"slot_{off:#x}"
 
 
-def _follow_stub_insns(cs: capstone.Cs, dump: bytes, stub_va: int, image_base: int = IMAGE_BASE, limit: int = 280) -> list:
+def _disasm_one_cached(cs: capstone.Cs, dump: bytes, va: int, image_base: int, window: int = 15, cache: object = None):
+    if cache is not None:
+        return cache.one(va, window)  # type: ignore[attr-defined]
+    off = va - image_base
+    if not (0 <= off < len(dump)):
+        return None
+    return next(cs.disasm(dump[off : off + window], va), None)
+
+
+def _follow_stub_insns(
+    cs: capstone.Cs,
+    dump: bytes,
+    stub_va: int,
+    image_base: int = IMAGE_BASE,
+    limit: int = 280,
+    cache: object = None,
+) -> list:
     out = []
     cur = stub_va
     prev_mn = ""
@@ -96,7 +112,7 @@ def _follow_stub_insns(cs: capstone.Cs, dump: bytes, stub_va: int, image_base: i
         off = cur - image_base
         if not (0 <= off < len(dump) - 15):
             break
-        ins = next(cs.disasm(dump[off : off + 15], cur), None)
+        ins = _disasm_one_cached(cs, dump, cur, image_base, 15, cache)
         if ins is None or ins.mnemonic == "int3":
             break
         out.append(ins)
@@ -122,8 +138,9 @@ def _extract_reg_maps_from_stub(
     dump: bytes,
     stub_va: int,
     image_base: int = IMAGE_BASE,
+    cache: object = None,
 ) -> tuple[dict[int, str], dict[int, str], int]:
-    insns = _follow_stub_insns(cs, dump, stub_va, image_base=image_base)
+    insns = _follow_stub_insns(cs, dump, stub_va, image_base=image_base, cache=cache)
     gpr: dict[int, str] = {}
     xmm: dict[int, str] = {}
     popped = ["rdx", "rcx", "rax", "rflags"]
@@ -172,13 +189,14 @@ def _skip_junk_and_collect(
     disp_hi: int,
     read_u8_va: int,
     image_base: int = IMAGE_BASE,
+    cache: object = None,
 ) -> tuple[int, list]:
     cur = start_va
     for _ in range(300):
         off = cur - image_base
         if not (0 <= off < len(dump) - 15):
             return cur, []
-        ins = next(cs.disasm(dump[off : off + 15], cur), None)
+        ins = _disasm_one_cached(cs, dump, cur, image_base, 15, cache)
         if ins is None:
             return cur, []
         if ins.mnemonic == "jmp" and ins.op_str.startswith("0x"):
@@ -192,8 +210,7 @@ def _skip_junk_and_collect(
             cur += ins.size
             zf_one = False
             for _j in range(250):
-                off2 = cur - image_base
-                ins2 = next(cs.disasm(dump[off2 : off2 + 15], cur), None)
+                ins2 = _disasm_one_cached(cs, dump, cur, image_base, 15, cache)
                 if ins2 is None:
                     break
                 if ins2.mnemonic == "pushfq":
@@ -226,13 +243,11 @@ def _skip_junk_and_collect(
             probe = cur + ins.size
             found_ud2_after = None
             for _p in range(18):
-                po = probe - image_base
-                pi = next(cs.disasm(dump[po : po + 15], probe), None)
+                pi = _disasm_one_cached(cs, dump, probe, image_base, 15, cache)
                 if pi is None:
                     break
                 if pi.mnemonic == "pop" and pi.op_str == reg:
-                    no = probe + pi.size - image_base
-                    ni = next(cs.disasm(dump[no : no + 8], probe + pi.size), None)
+                    ni = _disasm_one_cached(cs, dump, probe + pi.size, image_base, 8, cache)
                     if ni is not None and ni.mnemonic == "ud2":
                         found_ud2_after = probe + pi.size + ni.size
                     break
@@ -250,7 +265,7 @@ def _skip_junk_and_collect(
         off = cur - image_base
         if not (0 <= off < len(dump) - 15):
             break
-        ins = next(cs.disasm(dump[off : off + 15], cur), None)
+        ins = _disasm_one_cached(cs, dump, cur, image_base, 15, cache)
         if ins is None:
             break
         if ins.mnemonic == "jmp" and ins.op_str.startswith("0x"):
@@ -274,15 +289,22 @@ def _skip_junk_and_collect(
     return body_va, out
 
 
-def _read_bsr_table(cs: capstone.Cs, dump: bytes, lea_ins, n_slots: int, stride: int = 16, image_base: int = IMAGE_BASE) -> list[str]:
+def _read_bsr_table(
+    cs: capstone.Cs,
+    dump: bytes,
+    lea_ins,
+    n_slots: int,
+    stride: int = 16,
+    image_base: int = IMAGE_BASE,
+    cache: object = None,
+) -> list[str]:
     base = parse_rip_target(lea_ins)
     if base is None:
         return []
     out = []
     for idx in range(n_slots):
         va = base + idx * stride
-        off = va - image_base
-        ins = next(cs.disasm(dump[off : off + stride], va), None)
+        ins = _disasm_one_cached(cs, dump, va, image_base, stride, cache)
         if ins is None:
             out.append("?")
         else:
@@ -290,7 +312,13 @@ def _read_bsr_table(cs: capstone.Cs, dump: bytes, lea_ins, n_slots: int, stride:
     return out
 
 
-def _read_cmp_chain_ops(cs: capstone.Cs, dump: bytes, insns: list, image_base: int = IMAGE_BASE) -> dict[int, str]:
+def _read_cmp_chain_ops(
+    cs: capstone.Cs,
+    dump: bytes,
+    insns: list,
+    image_base: int = IMAGE_BASE,
+    cache: object = None,
+) -> dict[int, str]:
     ops: dict[int, str] = {}
     start = next(
         (i for i, ins in enumerate(insns) if ins.mnemonic == "cmp" and ins.op_str.startswith(("r9d, ", "ecx, "))),
@@ -300,18 +328,18 @@ def _read_cmp_chain_ops(cs: capstone.Cs, dump: bytes, insns: list, image_base: i
         return ops
     cur = insns[start].address
     for _ in range(16):
-        pi = next(cs.disasm(dump[cur - image_base : cur - image_base + 15], cur), None)
+        pi = _disasm_one_cached(cs, dump, cur, image_base, 15, cache)
         if pi is None or (pi.mnemonic == "mov" and pi.op_str.startswith("qword ptr [r12")):
             break
         if pi.mnemonic == "cmp" and pi.op_str.startswith(("r9d, ", "ecx, ")):
             val = int(pi.op_str.split(", ")[1], 0)
-            p_jne = next(cs.disasm(dump[cur + pi.size - image_base : cur + pi.size - image_base + 15], cur + pi.size), None)
+            p_jne = _disasm_one_cached(cs, dump, cur + pi.size, image_base, 15, cache)
             if p_jne is None or p_jne.mnemonic != "jne":
                 break
             body_cur = cur + pi.size + p_jne.size
             parts: list[str] = []
             for _b in range(4):
-                bi = next(cs.disasm(dump[body_cur - image_base : body_cur - image_base + 15], body_cur), None)
+                bi = _disasm_one_cached(cs, dump, body_cur, image_base, 15, cache)
                 if bi is None or bi.mnemonic in ("pushfq", "jmp") or bi.op_str.startswith("qword ptr [r12"):
                     break
                 parts.append(f"{bi.mnemonic} {bi.op_str}")
@@ -323,7 +351,7 @@ def _read_cmp_chain_ops(cs: capstone.Cs, dump: bytes, insns: list, image_base: i
         parts = []
         body_cur = cur
         for _b in range(4):
-            bi = next(cs.disasm(dump[body_cur - image_base : body_cur - image_base + 15], body_cur), None)
+            bi = _disasm_one_cached(cs, dump, body_cur, image_base, 15, cache)
             if bi is None or bi.mnemonic in ("pushfq", "jmp") or bi.op_str.startswith("qword ptr [r12"):
                 break
             parts.append(f"{bi.mnemonic} {bi.op_str}")
@@ -334,9 +362,16 @@ def _read_cmp_chain_ops(cs: capstone.Cs, dump: bytes, insns: list, image_base: i
     return ops
 
 
-def _classify_handler(cs: capstone.Cs, dump: bytes, vm: VmSpec, op: int, hva: int) -> HandlerSpec:
+def _classify_handler(
+    cs: capstone.Cs,
+    dump: bytes,
+    vm: VmSpec,
+    op: int,
+    hva: int,
+    cache: object = None,
+) -> HandlerSpec:
     ib = vm.image_base
-    body_va, insns = _skip_junk_and_collect(cs, dump, hva, vm.disp_va, vm.disp_hi, vm.base_va, image_base=ib)
+    body_va, insns = _skip_junk_and_collect(cs, dump, hva, vm.disp_va, vm.disp_hi, vm.base_va, image_base=ib, cache=cache)
     raw = tuple(f"{i.mnemonic} {i.op_str}" for i in insns)
     joined = " ; ".join(raw)
     u8_hex = hex(vm.base_va)
@@ -379,7 +414,7 @@ def _classify_handler(cs: capstone.Cs, dump: bytes, vm: VmSpec, op: int, hva: in
 
     if raw[0] == f"call {u8_hex}" and raw[1] == "and eax, 0x1f" and "movq xmm1, rcx" in joined:
         lea_ins = next((i for i in insns if i.mnemonic == "lea" and i.op_str.startswith("r11, [rip")), None)
-        tbl = _read_bsr_table(cs, dump, lea_ins, 32, 32, image_base=ib) if lea_ins else []
+        tbl = _read_bsr_table(cs, dump, lea_ins, 32, 32, image_base=ib, cache=cache) if lea_ins else []
         return HandlerSpec(op, hva, body_va, "SSE_OP", {"table": tbl}, raw)
 
     if raw[0] == f"call {u8_hex}" and "and eax, 0xf0" in joined and "add eax, 0x80" in joined:
@@ -428,35 +463,35 @@ def _classify_handler(cs: capstone.Cs, dump: bytes, vm: VmSpec, op: int, hva: in
         return HandlerSpec(op, hva, body_va, "SHL_IMM", {}, raw)
 
     if raw[0] == f"call {u8_hex}" and "mov rcx, rax" in joined and "cmp ecx, 0" in joined:
-        sub_ops = _read_cmp_chain_ops(cs, dump, insns, image_base=ib)
+        sub_ops = _read_cmp_chain_ops(cs, dump, insns, image_base=ib, cache=cache)
         return HandlerSpec(op, hva, body_va, "BSWAP_OP", {"sub_ops": sub_ops}, raw)
 
     if raw[0] == f"call {u8_hex}" and "mov r9, rax" in joined and "cmp r9d, 2" in joined:
-        sub_ops = _read_cmp_chain_ops(cs, dump, insns, image_base=ib)
+        sub_ops = _read_cmp_chain_ops(cs, dump, insns, image_base=ib, cache=cache)
         return HandlerSpec(op, hva, body_va, "IMUL_OP", {"sub_ops": sub_ops}, raw)
 
     if "bsr r9d, r9d" in joined:
         lea_ins = next((i for i in insns if i.mnemonic == "lea" and i.op_str.startswith("r11, [rip")), None)
         if re.search(r"mov rdx, qword ptr \[r12(?: \+ (?:0x[0-9a-f]+|[0-9]+))?\]", joined) and "mov rcx, qword ptr [r12 + rbx]" in joined:
-            tbl = _read_bsr_table(cs, dump, lea_ins, 16, 16, image_base=ib) if lea_ins else []
+            tbl = _read_bsr_table(cs, dump, lea_ins, 16, 16, image_base=ib, cache=cache) if lea_ins else []
             return HandlerSpec(op, hva, body_va, "DIV_MOD", {"table": tbl}, raw)
         if "and r8d, 3" in joined and "dec r9d" in joined:
             if "mov rdx, qword ptr [r12 + rbx]" in joined:
-                tbl = _read_bsr_table(cs, dump, lea_ins, 9, 16, image_base=ib) if lea_ins else []
+                tbl = _read_bsr_table(cs, dump, lea_ins, 9, 16, image_base=ib, cache=cache) if lea_ins else []
                 return HandlerSpec(op, hva, body_va, "ALU_SHIFT_2", {"table": tbl}, raw)
-            tbl = _read_bsr_table(cs, dump, lea_ins, 12, 16, image_base=ib) if lea_ins else []
+            tbl = _read_bsr_table(cs, dump, lea_ins, 12, 16, image_base=ib, cache=cache) if lea_ins else []
             return HandlerSpec(op, hva, body_va, "ALU_SHIFT_1", {"table": tbl}, raw)
         if "and r8d, 1" in joined and "mov rdx, qword ptr [r12 + rbx]" in joined and "mov rcx, qword ptr [r12 + rbx]" in joined:
-            tbl = _read_bsr_table(cs, dump, lea_ins, 6, 16, image_base=ib) if lea_ins else []
+            tbl = _read_bsr_table(cs, dump, lea_ins, 6, 16, image_base=ib, cache=cache) if lea_ins else []
             return HandlerSpec(op, hva, body_va, "ALU_3ARG", {"table": tbl}, raw)
         if "mov rdx, qword ptr [r12 + rbx]" in joined:
-            tbl = _read_bsr_table(cs, dump, lea_ins, 36, 16, image_base=ib) if lea_ins else []
+            tbl = _read_bsr_table(cs, dump, lea_ins, 36, 16, image_base=ib, cache=cache) if lea_ins else []
             return HandlerSpec(op, hva, body_va, "ALU_BIN", {"table": tbl}, raw)
         if "mov rcx, qword ptr [r12 + rbx]" in joined:
-            tbl = _read_bsr_table(cs, dump, lea_ins, 20, 16, image_base=ib) if lea_ins else []
+            tbl = _read_bsr_table(cs, dump, lea_ins, 20, 16, image_base=ib, cache=cache) if lea_ins else []
             return HandlerSpec(op, hva, body_va, "ALU_CMP", {"table": tbl}, raw)
         if "mov rax, qword ptr [r12 + rbx]" in joined:
-            tbl = _read_bsr_table(cs, dump, lea_ins, 16, 16, image_base=ib) if lea_ins else []
+            tbl = _read_bsr_table(cs, dump, lea_ins, 16, 16, image_base=ib, cache=cache) if lea_ins else []
             return HandlerSpec(op, hva, body_va, "ALU_UN", {"table": tbl}, raw)
 
     if raw == ("sub rbx, 8",):
@@ -505,8 +540,11 @@ def extract_vm_specs(
     *,
     layout: SekaiImageLayout = DEFAULT_SEKAI_LAYOUT,
 ) -> dict[int, VmSpec]:
+    from .helpers import DisasmCache
+
     cs = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
     ib = layout.image_base
+    dcache = DisasmCache(cs, dump, ib)
     vm_bases = layout.vm_bases
     scan_lo, scan_hi = layout.stub_scan_range
 
@@ -529,7 +567,7 @@ def extract_vm_specs(
                     if dump[idx - back - 1 : idx - back] == b"\xcc":
                         start = va - back
                         break
-            for ins in _follow_stub_insns(cs, dump, start, image_base=ib):
+            for ins in _follow_stub_insns(cs, dump, start, image_base=ib, cache=dcache):
                 if ins.mnemonic == "jmp" and ins.op_str.startswith("0x"):
                     tgt = int(ins.op_str, 0)
                     for i, vb in enumerate(vm_bases, start=2):
@@ -569,7 +607,7 @@ def extract_vm_specs(
             elif i.mnemonic == "jmp" and i.op_str == "rax":
                 break
         key_val = struct.unpack_from("<Q", dump, key_va - ib)[0]
-        gpr, xmm, rsp_off = _extract_reg_maps_from_stub(cs, dump, vm_stub[vi], image_base=ib)
+        gpr, xmm, rsp_off = _extract_reg_maps_from_stub(cs, dump, vm_stub[vi], image_base=ib, cache=dcache)
         vm = VmSpec(
             vm_index=vi,
             base_va=vb,
@@ -593,7 +631,7 @@ def extract_vm_specs(
         )
         for op in range(256):
             hva = vm.decode_handler_va(op, dump)
-            vm.handlers[op] = _classify_handler(cs, dump, vm, op, hva)
+            vm.handlers[op] = _classify_handler(cs, dump, vm, op, hva, cache=dcache)
         specs[vi] = vm
     return specs
 
@@ -773,8 +811,10 @@ def decode_one_insn(dump: bytes, vm: VmSpec, pc: int, r14: int) -> VmInsn:
 
 
 def devirtualize_cfg(dump: bytes, vm: VmSpec, r13_init: int, r14_init: int, max_blocks: int = 2000) -> dict[str, object]:
+    import collections as _col
+
     ib = vm.image_base
-    worklist: list[tuple[int, int]] = [(r13_init, r14_init)]
+    worklist: _col.deque[tuple[int, int]] = _col.deque([(r13_init, r14_init)])
     blocks: dict[tuple[int, int], list[VmInsn]] = {}
     edges: dict[tuple[int, int], list[tuple[int, int]]] = {}
     errors: list[str] = []
@@ -782,7 +822,7 @@ def devirtualize_cfg(dump: bytes, vm: VmSpec, r13_init: int, r14_init: int, max_
     total_insns = 0
 
     while worklist and len(blocks) < max_blocks:
-        start = worklist.pop(0)
+        start = worklist.popleft()
         if start in blocks:
             continue
         pc, r14 = start

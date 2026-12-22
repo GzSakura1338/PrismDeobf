@@ -29,6 +29,7 @@ from prismdeobf.emitters import (
     ReplayVerifier,
     UnpackedBinaryEmitter,
     UnresolvedApiAuditGate,
+    patch_native_obf_jar,
 )
 from prismdeobf.engine import ElfBinaryImage, NativeSessionImpl, PeBinaryImage, PipelineConfig, PipelineReport, PipelineRunner, PluginRegistry, RawBinaryImage
 from prismdeobf.engine.pipeline import PassInvocation
@@ -135,6 +136,7 @@ class PrismPipelineBuilder:
         self._resource_quota: Optional[ResourceQuota] = None
         self._yaml_net_routes: list[NetRouteRule] = []
         self._offline_strict_override: Optional[bool] = None
+        self._patch_jar_cfg: Optional[dict[str, Any]] = None
 
     def input_binary(self, path: Path | str) -> PrismPipelineBuilder:
         self._binary_path = Path(path)
@@ -303,6 +305,9 @@ class PrismPipelineBuilder:
             b.emit(t["id"])
         for g in pipe.get("verify", {}).get("gates", []):
             b.verify(g["id"], **g.get("config", {}))
+        pj = em.get("patch_jar")
+        if isinstance(pj, dict):
+            b._patch_jar_cfg = dict(pj)
 
         sb_cfg = cfg.get("sandbox")
         if isinstance(sb_cfg, dict):
@@ -469,6 +474,20 @@ class PrismPipelineBuilder:
                 for eid in self._emitters:
                     if eid in reg.emitters:
                         artifacts.append(reg.emitters[eid].emit(session, session.functions(), self._out_dir))
+                if self._patch_jar_cfg and self._patch_jar_cfg.get("out_jar"):
+                    src_jar = self._patch_jar_cfg.get("src_jar") or self._companion_jar
+                    bundle_path = Path(self._patch_jar_cfg.get("bundle") or (self._out_dir / "lift_bundle.jsonl"))
+                    if src_jar and bundle_path.is_file():
+                        pr = patch_native_obf_jar(
+                            src_jar,
+                            bundle_path,
+                            self._patch_jar_cfg["out_jar"],
+                            loader_class=str(self._patch_jar_cfg.get("loader_class", "")),
+                            hidden_class=str(self._patch_jar_cfg.get("hidden_class", "")),
+                            remove_entries=tuple(self._patch_jar_cfg.get("remove_entries", ())),
+                            allow_remaining_native=bool(self._patch_jar_cfg.get("allow_remaining_native", False)),
+                        )
+                        artifacts.append(EmitArtifact("emitter.native-obf-jar-patcher", Path(pr.out_jar).parent, (pr.out_jar,), pr.stdout.strip()))
 
             all_ok = combined_report.succeeded and all(g.status.value != "FAIL" for g in gate_reports)
             return RunSummary(all_ok, combined_report, tuple(artifacts), tuple(gate_reports), session)

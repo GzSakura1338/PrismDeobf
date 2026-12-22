@@ -55,6 +55,7 @@ class VirtualMemoryImpl:
         self._active_snapshot: Optional[MemorySnapshot] = None
         self._max_mapped_bytes: Optional[int] = None
         self._on_snapshot_saved: Optional[Callable[[], None]] = None
+        self._on_snapshot_released: Optional[Callable[[], None]] = None
         self._on_exec_bytes: Optional[Callable[[int, bytes], None]] = None
 
     def set_memory_limit(self, max_bytes: Optional[int]) -> None:
@@ -118,11 +119,13 @@ class VirtualMemoryImpl:
                     page_label[p] = label
                     dirty.add(p)
             else:
-                uc.mem_protect(cur, PAGE_SIZE, uc_prot)
-                page_prot[cur] = prot
-                if label:
-                    page_label[cur] = label
-                cur += PAGE_SIZE
+                run_start = cur
+                while cur < end and cur in page_prot:
+                    page_prot[cur] = prot
+                    if label:
+                        page_label[cur] = label
+                    cur += PAGE_SIZE
+                uc.mem_protect(run_start, cur - run_start, uc_prot)
 
     def unmap(self, addr: int, size: int) -> None:
         if size <= 0:
@@ -133,12 +136,32 @@ class VirtualMemoryImpl:
         page_label = self._page_label
         dirty = self._dirty_pages
         uc = self._uc
-        for p in range(base, end, PAGE_SIZE):
-            if p in page_prot:
-                uc.mem_unmap(p, PAGE_SIZE)
-                del page_prot[p]
-                page_label.pop(p, None)
-                dirty.discard(p)
+        cur = base
+        while cur < end:
+            if cur in page_prot:
+                run_start = cur
+                while cur < end and cur in page_prot:
+                    del page_prot[cur]
+                    page_label.pop(cur, None)
+                    dirty.discard(cur)
+                    cur += PAGE_SIZE
+                uc.mem_unmap(run_start, cur - run_start)
+            else:
+                cur += PAGE_SIZE
+
+    def _batch_protect_pages(self, updates: list[tuple[int, MemProt]]) -> None:
+        if not updates:
+            return
+        uc = self._uc
+        run_start, run_prot = updates[0]
+        run_end = run_start + PAGE_SIZE
+        for p, nprot in updates[1:]:
+            if p == run_end and nprot == run_prot:
+                run_end += PAGE_SIZE
+            else:
+                uc.mem_protect(run_start, run_end - run_start, prot_to_uc(run_prot))
+                run_start, run_prot, run_end = p, nprot, p + PAGE_SIZE
+        uc.mem_protect(run_start, run_end - run_start, prot_to_uc(run_prot))
 
     def protect(
         self,
@@ -155,8 +178,9 @@ class VirtualMemoryImpl:
         base = addr & _PAGE_MASK
         end = (addr + size + PAGE_SIZE - 1) & _PAGE_MASK
         page_prot = self._page_prot
-        uc = self._uc
         on_exec = self._on_exec_bytes
+        updates: list[tuple[int, MemProt]] = []
+        new_exec_pages: list[int] = []
         for p in range(base, end, PAGE_SIZE):
             old_prot = page_prot.get(p)
             if old_prot is None:
@@ -170,12 +194,25 @@ class VirtualMemoryImpl:
                 if execute is not None:
                     new_prot = (new_prot | MemProt.EXEC) if execute else (new_prot & ~MemProt.EXEC)
             if new_prot != old_prot:
-                uc.mem_protect(p, PAGE_SIZE, prot_to_uc(new_prot))
                 page_prot[p] = new_prot
+                updates.append((p, new_prot))
                 if on_exec is not None and not (old_prot & MemProt.EXEC) and (new_prot & MemProt.EXEC):
-                    raw = bytes(uc.mem_read(p, PAGE_SIZE))
-                    if _XGETBV_SIG in raw:
-                        on_exec(p, raw)
+                    new_exec_pages.append(p)
+        self._batch_protect_pages(updates)
+        if on_exec is not None and new_exec_pages:
+            uc = self._uc
+            chunk_cap = 0x10000
+            idx = 0
+            while idx < len(new_exec_pages):
+                r_start = new_exec_pages[idx]
+                r_end = r_start + PAGE_SIZE
+                idx += 1
+                while idx < len(new_exec_pages) and new_exec_pages[idx] == r_end and (r_end - r_start) < chunk_cap:
+                    r_end += PAGE_SIZE
+                    idx += 1
+                raw = bytes(uc.mem_read(r_start, r_end - r_start))
+                if _XGETBV_SIG in raw:
+                    on_exec(r_start, raw)
 
     def is_mapped(self, addr: int, size: int = 1) -> bool:
         if size <= 0:
@@ -365,11 +402,24 @@ class VirtualMemoryImpl:
                 else:
                     page_data.pop(p, None)
         else:
+            # 首次全量快照按连续已映射区间以最大 256KB 大块读取，减少跨边界调用
             page_data = {}
-            for p in page_prot:
-                raw = bytes(uc.mem_read(p, PAGE_SIZE))
-                if raw != _ZERO_PAGE:
-                    page_data[p] = raw
+            sorted_pages = sorted(page_prot)
+            chunk_cap = 0x40000
+            idx = 0
+            n_pages = len(sorted_pages)
+            while idx < n_pages:
+                r_start = sorted_pages[idx]
+                r_end = r_start + PAGE_SIZE
+                idx += 1
+                while idx < n_pages and sorted_pages[idx] == r_end and (r_end - r_start) < chunk_cap:
+                    r_end += PAGE_SIZE
+                    idx += 1
+                blob = bytes(uc.mem_read(r_start, r_end - r_start))
+                for off in range(0, len(blob), PAGE_SIZE):
+                    raw = blob[off:off + PAGE_SIZE]
+                    if raw != _ZERO_PAGE:
+                        page_data[r_start + off] = raw
 
         snap = MemorySnapshot(
             name=name,
@@ -384,6 +434,12 @@ class VirtualMemoryImpl:
             self._on_snapshot_saved()
         return snap
 
+    def release_snapshot(self) -> None:
+        self._active_snapshot = None
+        self._dirty_pages.clear()
+        if self._on_snapshot_released is not None:
+            self._on_snapshot_released()
+
     def restore_snapshot(self, snapshot: MemorySnapshot) -> dict[str, int]:
         uc = self._uc
         snap_prot = snapshot.page_prot
@@ -391,21 +447,45 @@ class VirtualMemoryImpl:
         cur_prot_map = self._page_prot
         same_base = self._active_snapshot is snapshot
 
+        remapped_pages: set[int] = set()
         if cur_prot_map.keys() != snap_prot.keys():
-            for extra in sorted(cur_prot_map.keys() - snap_prot.keys()):
-                uc.mem_unmap(extra, PAGE_SIZE)
-                del cur_prot_map[extra]
-                self._page_label.pop(extra, None)
-            for missing in sorted(snap_prot.keys() - cur_prot_map.keys()):
-                uc.mem_map(missing, PAGE_SIZE, prot_to_uc(snap_prot[missing]))
-                cur_prot_map[missing] = snap_prot[missing]
+            extra_pages = sorted(cur_prot_map.keys() - snap_prot.keys())
+            idx = 0
+            while idx < len(extra_pages):
+                r_start = extra_pages[idx]
+                r_end = r_start + PAGE_SIZE
+                idx += 1
+                while idx < len(extra_pages) and extra_pages[idx] == r_end:
+                    r_end += PAGE_SIZE
+                    idx += 1
+                uc.mem_unmap(r_start, r_end - r_start)
+                for p in range(r_start, r_end, PAGE_SIZE):
+                    del cur_prot_map[p]
+                    self._page_label.pop(p, None)
+            missing_pages = sorted(snap_prot.keys() - cur_prot_map.keys())
+            idx = 0
+            while idx < len(missing_pages):
+                r_start = missing_pages[idx]
+                r_prot = snap_prot[r_start]
+                r_end = r_start + PAGE_SIZE
+                idx += 1
+                while idx < len(missing_pages) and missing_pages[idx] == r_end and snap_prot[missing_pages[idx]] == r_prot:
+                    r_end += PAGE_SIZE
+                    idx += 1
+                uc.mem_map(r_start, r_end - r_start, prot_to_uc(r_prot))
+                for p in range(r_start, r_end, PAGE_SIZE):
+                    cur_prot_map[p] = r_prot
+                    remapped_pages.add(p)
 
-        for p, desired_prot in snap_prot.items():
+        prot_updates: list[tuple[int, MemProt]] = []
+        for p in sorted(snap_prot):
+            desired_prot = snap_prot[p]
             if cur_prot_map[p] != desired_prot:
-                uc.mem_protect(p, PAGE_SIZE, prot_to_uc(desired_prot))
                 cur_prot_map[p] = desired_prot
+                prot_updates.append((p, desired_prot))
+        self._batch_protect_pages(prot_updates)
 
-        pages_to_restore = self._dirty_pages if same_base else snap_prot.keys()
+        pages_to_restore = (self._dirty_pages | remapped_pages) if same_base else snap_prot.keys()
         for p in pages_to_restore:
             if p not in snap_prot:
                 continue

@@ -317,8 +317,5 @@ def make_branch_cond(builder: IrBuilder, cc: str, cmp_info: tuple[int, int, str]
 
 def read_session_bytes(session: NativeSession, addr: int, size: int) -> Optional[bytes]:
     if session.memory.is_mapped(addr, 1):
-        try:
-            return session.memory.read(addr, size)
-        except Exception:
-            pass
+        return session.memory.read_mapped_chunk(addr, size) or session.image.read_va(addr, size)
     return session.image.read_va(addr, size)

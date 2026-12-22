@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 from typing import Optional, Sequence
 
-from prismdeobf.api import ExtensionRegistrar, FunctionUnit, NativeSession, PassConfig, PassMetadata, PassResult, PipelinePhase, PluginDescriptor
+from prismdeobf.api import ContextKey, ExtensionRegistrar, FunctionUnit, NativeSession, PassConfig, PassMetadata, PassResult, PipelinePhase, PluginDescriptor
 from prismdeobf.api.spi import EmitArtifact
 
 from .config import DEFAULT_SEKAI_LAYOUT, SekaiImageLayout
@@ -18,6 +18,11 @@ SEKAI_IR_KEY = "sekai.java_ir"
 SEKAI_MEM_KEY = "sekai.static_memory"
 SEKAI_VMS_KEY = "sekai.vm_specs"
 SEKAI_STATIC_FLAGS_KEY = "sekai.static_flags"
+
+SEKAI_IR_CTX = ContextKey(SEKAI_IR_KEY, dict)
+SEKAI_MEM_CTX = ContextKey(SEKAI_MEM_KEY, object)
+SEKAI_VMS_CTX = ContextKey(SEKAI_VMS_KEY, object)
+SEKAI_STATIC_FLAGS_CTX = ContextKey(SEKAI_STATIC_FLAGS_KEY, dict)
 
 
 class SekaiDevirtPass:
@@ -47,12 +52,17 @@ class SekaiDevirtPass:
         specs = extract_vm_specs(mem.dump, list(bindings), layout=mem.layout if mem.layout else eff_layout)
         ir_result = extract_all_methods_ir(mem, specs, list(bindings))
         summary = ir_result["summary"]
+        session.put_ext(SEKAI_MEM_CTX, mem)
+        session.put_ext(SEKAI_VMS_CTX, specs)
+        session.put_ext(SEKAI_IR_CTX, ir_result)
         session.attributes[SEKAI_MEM_KEY] = mem
         session.attributes[SEKAI_VMS_KEY] = specs
         session.attributes[SEKAI_IR_KEY] = ir_result
         src_jar = self._config.get("src_jar")
         if src_jar is not None:
-            session.attributes[SEKAI_STATIC_FLAGS_KEY] = load_jar_method_static_flags(src_jar)
+            flags = load_jar_method_static_flags(src_jar)
+            session.put_ext(SEKAI_STATIC_FLAGS_CTX, flags)
+            session.attributes[SEKAI_STATIC_FLAGS_KEY] = flags
             session.attributes["sekai.src_jar"] = str(src_jar)
         patch_out_jar = self._config.get("patch_out_jar")
         if patch_out_jar is not None:
@@ -83,11 +93,11 @@ class SekaiJvmBundleEmitter:
 
     def emit(self, session: NativeSession, _functions: Sequence[FunctionUnit], out_dir: Path) -> EmitArtifact:
         out_dir.mkdir(parents=True, exist_ok=True)
-        ir_result = session.attributes.get(SEKAI_IR_KEY)
+        ir_result = session.get_ext(SEKAI_IR_CTX) or session.attributes.get(SEKAI_IR_KEY)
         if not isinstance(ir_result, dict):
             return EmitArtifact(self.emitter_id, out_dir, (), "无 Sekai IR 数据可发射")
-        mem = session.attributes.get(SEKAI_MEM_KEY)
-        static_flags = session.attributes.get(SEKAI_STATIC_FLAGS_KEY)
+        mem = session.get_ext(SEKAI_MEM_CTX) or session.attributes.get(SEKAI_MEM_KEY)
+        static_flags = session.get_ext(SEKAI_STATIC_FLAGS_CTX) or session.attributes.get(SEKAI_STATIC_FLAGS_KEY)
         bundle_path = out_dir / "sekai_lift_bundle.jsonl"
         lift_summary = lift_ir_bundle(
             ir_result["methods"],
