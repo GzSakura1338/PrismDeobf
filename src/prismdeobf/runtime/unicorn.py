@@ -230,6 +230,7 @@ class EmuContextImpl:
         self._stop_reason = StopReason.USER_STOP
         self._stop_message = ""
         self._pending_exception: Optional[CpuException] = None
+        self._pending_exception_force_pc: Optional[int] = None
         self._pending_mem_limit_exc: Optional[ResourceLimitExceededError] = None
         self._pending_lazy_stack: Optional[tuple[int, int, MemProt]] = None
         self._hook_handles: dict[int, int] = {}
@@ -507,6 +508,7 @@ class EmuContextImpl:
 
     def raise_software_exception(self, exc: CpuException) -> None:
         self._pending_exception = exc
+        self._pending_exception_force_pc = exc.rip
         self._uc.emu_stop()
 
     def has_pending_exception(self) -> bool:
@@ -573,6 +575,7 @@ class EmuContextImpl:
         b = budget or ExecBudget()
         self._stop_requested = False
         self._pending_exception = None
+        self._pending_exception_force_pc = None
         self._pending_mem_limit_exc = None
         self._pending_lazy_stack = None
         cur = start
@@ -673,7 +676,12 @@ class EmuContextImpl:
 
                 if self._pending_exception is not None:
                     cpu_exc = self._pending_exception
+                    force_pc = self._pending_exception_force_pc
                     self._pending_exception = None
+                    self._pending_exception_force_pc = None
+                    if force_pc is not None and cur != force_pc:
+                        uc.reg_write(pc_id, force_pc)
+                        cur = force_pc
                     if cpu_exc.is_fetch and err is not None and err.errno == UC_ERR_FETCH_PROT:
                         sec_name = self._nx_resolver(cpu_exc.fault_addr) if self._nx_resolver else None
                         if sec_name is not None:

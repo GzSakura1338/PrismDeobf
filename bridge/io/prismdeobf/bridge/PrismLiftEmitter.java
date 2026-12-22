@@ -3,6 +3,7 @@ package io.prismdeobf.bridge;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Predicate;
 
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.ClassWriter;
@@ -50,6 +51,10 @@ public final class PrismLiftEmitter {
     }
 
     public static MethodNode buildMethod(LiftBundleReader.LiftRecord record) {
+        return buildMethod(record, null);
+    }
+
+    public static MethodNode buildMethod(LiftBundleReader.LiftRecord record, Predicate<String> isInterfaceFn) {
         int access = record.access() & ~Opcodes.ACC_NATIVE;
         MethodNode mn = new MethodNode(access, record.name(), record.desc(), null, null);
         Map<String, LabelNode> labels = new HashMap<>();
@@ -98,7 +103,13 @@ public final class PrismLiftEmitter {
                     case "LDC_D" -> list.add(new LdcInsnNode(((Number) ins.get("value")).doubleValue()));
                     case "LDC_D_BITS" -> list.add(new LdcInsnNode(Double.longBitsToDouble(((Number) ins.get("value")).longValue())));
                     case "LDC_S" -> list.add(new LdcInsnNode(String.valueOf(ins.get("value"))));
-                    case "LDC_CLASS" -> list.add(new LdcInsnNode(Type.getObjectType(String.valueOf(ins.get("desc")))));
+                    case "LDC_CLASS" -> {
+                        String d = String.valueOf(ins.get("desc"));
+                        Type t = (d.startsWith("[") || (d.startsWith("L") && d.endsWith(";")))
+                            ? Type.getType(d)
+                            : Type.getObjectType(d);
+                        list.add(new LdcInsnNode(t));
+                    }
                     case "DUP" -> list.add(new InsnNode(Opcodes.DUP));
                     case "DUP_X1" -> list.add(new InsnNode(Opcodes.DUP_X1));
                     case "DUP_X2" -> list.add(new InsnNode(Opcodes.DUP_X2));
@@ -237,16 +248,21 @@ public final class PrismLiftEmitter {
                         list.add(new TableSwitchInsnNode(intOf(ins, "min"), intOf(ins, "max"), requireLabel(labels, ins, "default"), tgts));
                     }
                     case "INVOKEDYNAMIC" -> {
+                        String bsmOwner = String.valueOf(ins.get("bsmOwner"));
+                        boolean bsmItf = isInterfaceFn != null && isInterfaceFn.test(bsmOwner);
                         Handle bsm = new Handle(
                             Opcodes.H_INVOKESTATIC,
-                            String.valueOf(ins.get("bsmOwner")),
+                            bsmOwner,
                             String.valueOf(ins.get("bsmName")),
                             String.valueOf(ins.get("bsmDesc")),
-                            false
+                            bsmItf
                         );
                         @SuppressWarnings("unchecked")
                         List<Object> rawArgs = (List<Object>) ins.getOrDefault("bsmArgs", List.of());
-                        Object[] bsmArgs = rawArgs.toArray();
+                        Object[] bsmArgs = new Object[rawArgs.size()];
+                        for (int k = 0; k < rawArgs.size(); k++) {
+                            bsmArgs[k] = decodeBsmArg(rawArgs.get(k), isInterfaceFn);
+                        }
                         list.add(new InvokeDynamicInsnNode(
                             String.valueOf(ins.get("name")),
                             String.valueOf(ins.get("desc")),
@@ -363,6 +379,38 @@ public final class PrismLiftEmitter {
 
     private static int intOf(Map<String, Object> ins, String key) {
         return ((Number) ins.get(key)).intValue();
+    }
+
+    private static Object decodeBsmArg(Object raw, Predicate<String> isInterfaceFn) {
+        if (raw instanceof List<?> lst && !lst.isEmpty()) {
+            String kind = String.valueOf(lst.get(0));
+            return switch (kind) {
+                case "str" -> lst.size() > 1 && lst.get(1) != null ? String.valueOf(lst.get(1)) : "";
+                case "mt" -> Type.getMethodType(String.valueOf(lst.get(1)));
+                case "mh" -> {
+                    String tagName = String.valueOf(lst.get(1));
+                    int tag = switch (tagName) {
+                        case "H_GETFIELD" -> Opcodes.H_GETFIELD;
+                        case "H_GETSTATIC" -> Opcodes.H_GETSTATIC;
+                        case "H_PUTFIELD" -> Opcodes.H_PUTFIELD;
+                        case "H_PUTSTATIC" -> Opcodes.H_PUTSTATIC;
+                        case "H_INVOKEVIRTUAL" -> Opcodes.H_INVOKEVIRTUAL;
+                        case "H_INVOKESTATIC" -> Opcodes.H_INVOKESTATIC;
+                        case "H_INVOKESPECIAL" -> Opcodes.H_INVOKESPECIAL;
+                        case "H_NEWINVOKESPECIAL" -> Opcodes.H_NEWINVOKESPECIAL;
+                        case "H_INVOKEINTERFACE" -> Opcodes.H_INVOKEINTERFACE;
+                        default -> throw new IllegalArgumentException("未知的方法句柄类型: " + tagName);
+                    };
+                    String owner = String.valueOf(lst.get(2));
+                    String name = String.valueOf(lst.get(3));
+                    String desc = String.valueOf(lst.get(4));
+                    boolean itf = tag == Opcodes.H_INVOKEINTERFACE || (isInterfaceFn != null && isInterfaceFn.test(owner));
+                    yield new Handle(tag, owner, name, desc, itf);
+                }
+                default -> throw new IllegalArgumentException("未知的 BSM 参数类型: " + kind);
+            };
+        }
+        return raw;
     }
 
     private static LabelNode requireLabel(Map<String, LabelNode> labels, Map<String, Object> ins, String key) {

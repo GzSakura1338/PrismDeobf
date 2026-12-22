@@ -527,9 +527,9 @@ class TmdJniPhasePass:
                     emu.os_env.refresh_exception_table(emu)  # type: ignore[attr-defined]
                 if self._progress_log:
                     print(f"[tmd.jni-phase] 继续完成 DllMain: oep={oep_va:#x}", flush=True)
-                d_res = emu.run(
+                d_res = emu.call(
                     oep_va,
-                    emu.exit_addr,
+                    (base, 1, 0),
                     budget=ExecBudget(max_instructions=self._dll_main_budget, max_wall_seconds=180.0, slice_insns=self._slice_insns),
                 )
                 dllmain_status = f"{d_res.reason.name}:{d_res.return_value:#x}"
@@ -569,11 +569,13 @@ class TmdJniPhasePass:
                     ordered = ordered[:self._max_classes]
                 reg_count = 0
                 clinit_count = 0
+                pending_clinits: list[tuple[str, str, int]] = []
                 for cls_name, info in ordered:
                     cid = int(info.get("id", -1))  # type: ignore[arg-type]
                     if cid < 0:
                         continue
                     ch = jni._find_class_handle(cls_name)
+                    jni._pending_exception = None
                     emu.call(loader_binding.native_addr, (jni.env_ptr, loader_cls_h, cid, ch), budget=call_b)
                     reg_count += 1
                     hm = str(info.get("hidden_method", ""))
@@ -581,11 +583,15 @@ class TmdJniPhasePass:
                     if ho:
                         hidden_owners.add(ho)
                     if hm:
-                        fn_bd = next((b for b in jni.discovered_bindings() if b.java_name == hm), None)
-                        if fn_bd is not None:
-                            hc = jni._find_class_handle(ho or fn_bd.java_owner)
-                            emu.call(fn_bd.native_addr, (jni.env_ptr, hc, ch), budget=call_b)
-                            clinit_count += 1
+                        if self._replay_lazy:
+                            pending_clinits.append((hm, ho, ch))
+                        else:
+                            fn_bd = next((b for b in jni.discovered_bindings() if b.java_name == hm), None)
+                            if fn_bd is not None:
+                                hc = jni._find_class_handle(ho or fn_bd.java_owner)
+                                jni._pending_exception = None
+                                emu.call(fn_bd.native_addr, (jni.env_ptr, hc, ch), budget=call_b)
+                                clinit_count += 1
                 if self._progress_log:
                     print(f"[tmd.jni-phase] 自动注册类={reg_count}, 执行隐藏clinit={clinit_count}, 累计绑定={len(jni.discovered_bindings())}", flush=True)
 
@@ -657,6 +663,7 @@ class TmdJniPhasePass:
                 dummy_loader = jni._find_class_handle("java/lang/ClassLoader")
                 lazy_b = ExecBudget(max_instructions=50_000_000, max_wall_seconds=10.0, slice_insns=min(self._slice_insns, 5_000_000))
                 for ent in lazy_sites:
+                    jni._pending_exception = None
                     call_args = [jni.env_ptr]
                     for a_ in ent["args"][1:]:  # type: ignore[index]
                         if "c" in a_:
@@ -675,6 +682,16 @@ class TmdJniPhasePass:
                         lazy_ok += 1
                 if self._progress_log:
                     print(f"[tmd.jni-phase] 懒解析重放: {lazy_ok}/{lazy_total} ok", flush=True)
+
+            if self._replay_lazy and 'pending_clinits' in locals() and pending_clinits:
+                bd_by_name = {b.java_name: b for b in jni.discovered_bindings()}
+                call_b = ExecBudget(max_instructions=self._call_budget, max_wall_seconds=60.0, slice_insns=self._slice_insns)
+                for hm, ho, ch in pending_clinits:
+                    fn_bd = bd_by_name.get(hm)
+                    if fn_bd is not None:
+                        hc = jni._find_class_handle(ho or fn_bd.java_owner)
+                        jni._pending_exception = None
+                        emu.call(fn_bd.native_addr, (jni.env_ptr, hc, ch), budget=call_b)
 
             for lo, hi in data_ranges:
                 raw_found = jni.scan_cached_handles(emu, lo, hi)

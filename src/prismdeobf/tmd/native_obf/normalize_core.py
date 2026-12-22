@@ -1,9 +1,9 @@
 from . import sym_core as sym
 from .sym_core import is_c, const, simp, trunc, ext, eval_cc, width, mask, sx
 
-PLUMB_KINDS = {"plumb", "excheck", "exoccur", "exclear", "exit", "lazy_class", "lazy_method", "lazy_smethod", "lazy_field",
+PLUMB_KINDS = {"plumb", "newgref", "deref", "chrono_now", "excheck", "exoccur", "exclear", "exit", "lazy_class", "lazy_method", "lazy_smethod", "lazy_field",
                "lazy_sfield", "unknown_lazy"}
-ASSUME_ZERO_KINDS = {"plumb", "excheck", "exoccur", "exclear", "lazy_class", "lazy_method", "lazy_smethod", "lazy_field",
+ASSUME_ZERO_KINDS = {"plumb", "newgref", "deref", "chrono_now", "excheck", "exoccur", "exclear", "lazy_class", "lazy_method", "lazy_smethod", "lazy_field",
                      "lazy_sfield"}
 
 
@@ -34,12 +34,58 @@ class Frame:
         return (self.zmax - self.local0) // 8 if self.local0 is not None else None
 
 
-def detect_frame(blocks, entry, nparams=None, void=False):
+def _is_zero_val(expr, lifter=None):
+    if sym.is_c(expr) and expr[1] == 0:
+        return True
+    if (
+        isinstance(expr, tuple)
+        and expr[0] == "glob"
+        and len(expr) >= 3
+        and expr[2] == 64
+        and lifter is not None
+        and getattr(lifter, "static_reader", None) is not None
+    ):
+        addr = expr[1]
+        if any(lo <= addr < hi for lo, hi in lifter.rodata_ranges):
+            return lifter.static_reader(addr, 8) == 0
+    return False
+
+
+def detect_frame(blocks, entry, nparams=None, void=False, lifter=None):
     """Frame layout: zero-initialised jvalue region and the arg->local copies."""
     fr = Frame()
     if void:
         fr.ret_off = None
-    zs = []
+    slot_copies = {}
+    for b in blocks.values():
+        for ef in b.effects:
+            if ef[0] == "set" and ef[1][0] == "slot" and ef[2][0] == "slot" and ef[1][2] == ef[2][2]:
+                slot_copies.setdefault(ef[1][1], set()).add(ef[2][1])
+    if not void:
+        def _unwrap_ret(expr):
+            if expr is None:
+                return None
+            rv = expr
+            while isinstance(rv, tuple) and rv[0] in ("ins", "x", "t"):
+                rv = rv[2] if rv[0] == "ins" else rv[1]
+            return rv
+
+        for b in blocks.values():
+            t = b.term
+            if t[0] == "ret":
+                rv = _unwrap_ret(t[1])
+                if rv is None or rv[0] != "slot":
+                    if len(t) >= 3 and t[2] is not None:
+                        xrv = _unwrap_ret(t[2])
+                        if xrv is not None and xrv[0] == "slot":
+                            rv = xrv
+                if rv is not None and rv[0] == "slot":
+                    src = slot_copies.get(rv[1])
+                    if src and len(src) == 1:
+                        fr.ret_off = next(iter(src))
+                    else:
+                        fr.ret_off = rv[1]
+                    break
     todo = [entry]
     seen = set()
     order = []
@@ -54,42 +100,90 @@ def detect_frame(blocks, entry, nparams=None, void=False):
             todo.append(t[1])
         elif t[0] == "br":
             todo.extend([t[3], t[2]])
+    best_run = []
+    fallback_run = []
     for a in order:
-        run = [ef for ef in blocks[a].effects if ef[0] == "set" and ef[1][0] == "slot" and ef[1][2] == 64 and sym.is_c(ef[2]) and ef[2][1] == 0 and ef[1][1] >= 0x20]
-        if len(run) >= 4:
-            zs = sorted(ef[1][1] for ef in run)
+        blk = blocks[a]
+        is_exit_blk = blk.term is not None and blk.term[0] in ("ret", "trap")
+        cur = []
+        blk_best = []
+        for ef in blk.effects:
+            if (
+                ef[0] == "set"
+                and ef[1][0] == "slot"
+                and ef[1][2] == 64
+                and _is_zero_val(ef[2], lifter)
+                and ef[1][1] != fr.ret_off
+                and ef[1][1] % 8 == 0
+            ):
+                if cur and cur[-1][1][1] - ef[1][1] == 8:
+                    cur.append(ef)
+                else:
+                    if len(cur) > len(blk_best):
+                        blk_best = cur
+                    cur = [ef]
+            else:
+                if len(cur) > len(blk_best):
+                    blk_best = cur
+                cur = []
+        if len(cur) > len(blk_best):
+            blk_best = cur
+        if not blk_best:
+            continue
+        if is_exit_blk and len(blk_best) == 1:
+            if not fallback_run:
+                fallback_run = blk_best
+            continue
+        if len(blk_best) > len(best_run):
+            best_run = blk_best
+        if len(best_run) >= 4:
             break
-    slot_copies = {}
+    if not best_run:
+        best_run = fallback_run
+    if not best_run:
+        return fr
+    zs = sorted(ef[1][1] for ef in best_run)
+    fr.zmin, fr.zmax = zs[0], zs[-1]
+    run_head_id = id(best_run[0])
+    start_idx = 0
+    for idx, a in enumerate(order):
+        if any(id(ef) == run_head_id for ef in blocks[a].effects):
+            start_idx = idx
+            break
+    # 收集入口块被 incoming 寄存器（in.* / in.xmm*）直接写入的入参溢出槽集合，以及函数内所有被写过的槽；
+    # Win64 第 5+ 个栈传参数只读不写（src[1] not in written_slots），而 AllocObject 等临时槽一定被写过。
+    arg_spills = set()
+    written_slots = set()
     for b in blocks.values():
         for ef in b.effects:
-            if ef[0] == "set" and ef[1][0] == "slot" and ef[2][0] == "slot" and ef[1][2] == ef[2][2]:
-                slot_copies.setdefault(ef[1][1], set()).add(ef[2][1])
-    for b in blocks.values():
-        t = b.term
-        if t[0] == "ret" and not void:
-            rv = t[1]
-            while rv[0] in ("ins", "x", "t"):
-                rv = rv[2] if rv[0] == "ins" else rv[1]
-            if rv[0] == "slot":
-                src = slot_copies.get(rv[1])
-                if src and len(src) == 1:
-                    fr.ret_off = next(iter(src))
-    if not zs:
-        return fr
-    fr.zmin, fr.zmax = zs[0], zs[-1]
+            if ef[0] == "set" and ef[1][0] == "slot":
+                written_slots.add(ef[1][1])
+    if entry in blocks:
+        for ef in blocks[entry].effects:
+            if ef[0] == "set" and ef[1][0] == "slot" and not fr.is_jv(ef[1][1]):
+                sv = ef[2]
+                while isinstance(sv, tuple) and sv[0] in ("t", "x", "ins"):
+                    sv = sv[2] if sv[0] == "ins" else sv[1]
+                if isinstance(sv, tuple) and sv[0] in ("in", "inx"):
+                    arg_spills.add(ef[1][1])
     copies = []
     stop = False
-    for a in order:
+    for a in order[start_idx:]:
         for ef in blocks[a].effects:
             if ef[0] != "set" or ef[1][0] != "slot" or not fr.is_jv(ef[1][1]):
                 continue
             src = ef[2]
-            if sym.is_c(src) and src[1] == 0:
+            if _is_zero_val(src, lifter):
                 continue
             while src[0] in ("t", "x"):
                 src = src[1]
             if src[0] == "slot" and not fr.is_jv(src[1]):
+                if arg_spills and src[1] not in arg_spills and src[1] in written_slots:
+                    stop = True
+                    break
                 copies.append((ef[1][1], src[1]))
+            elif src[0] in ("in", "inx"):
+                copies.append((ef[1][1], src))
             else:
                 stop = True
                 break
@@ -101,7 +195,7 @@ def detect_frame(blocks, entry, nparams=None, void=False):
         fr.local0 = max(d for d, s in copies)
         fr.params = {d: s for d, s in copies}
     else:
-        fr.local0 = lowest_cstack_slot(blocks, fr, run) - 8
+        fr.local0 = lowest_cstack_slot(blocks, fr, best_run) - 8
     return fr
 
 
@@ -218,13 +312,16 @@ class Normalizer:
         self.build_defs()
 
     def switch_key(self, e):
-        """(lo, key slot) of a jump-table guard operand zx(S[k]:32) [+/- c]."""
+        """(lo, key slot) of a jump-table guard operand zx(S[k]:32) [+/- c] or 32-bit S[k]:32 [+/- c]."""
         lo = 0
-        if e[0] == "op" and e[1] in ("add", "sub") and e[2] == 64 and is_c(e[4]):
-            lo = -e[4][1] if e[1] == "add" else e[4][1]
+        if e[0] == "op" and e[1] in ("add", "sub") and e[2] in (32, 64) and is_c(e[4]):
+            cval = sx(e[4][1], e[2]) if e[2] == 32 else e[4][1]
+            lo = -cval if e[1] == "add" else cval
             e = e[3]
         if e[0] == "x" and e[1][0] == "slot" and e[2] == 32 and e[3] == 64 and not e[4]:
             return lo, e[1]
+        if e[0] == "slot" and e[2] == 32:
+            return lo, e
         return None
 
     def lower_switches(self):
@@ -249,8 +346,15 @@ class Normalizer:
             if key is None or len(tmps) != 1:
                 continue
             lo, key_slot = key
-            tmp = ("slot", next(iter(tmps)), 32)
+            tmp_off = next(iter(tmps))
+            tmp = ("slot", tmp_off, 32)
             default = p.term[2]
+            # 若前驱块把 key - lo 的结果写入了 tmp_off，改写为直接保存 key_slot 以便 do_temp_store 识别为 cs 拷贝
+            rewrote_tmp = False
+            for idx_ef, ef in enumerate(p.effects):
+                if ef[0] == "set" and ef[1][0] == "slot" and ef[1][1] == tmp_off:
+                    p.effects[idx_ef] = ("set", ("slot", tmp_off, 32), key_slot)
+                    rewrote_tmp = True
             labels = []
             for _ in targets:
                 self.labels += 1
@@ -260,7 +364,8 @@ class Normalizer:
                 if i == 0:
                     c = ("cond", "e", ("cmp", 32, key_slot, const(lo & 0xFFFFFFFF)))
                 else:
-                    c = ("cond", "e", ("cmp", 32, tmp, const(i)))
+                    cmp_val = (lo + i) if rewrote_tmp else i
+                    c = ("cond", "e", ("cmp", 32, tmp, const(cmp_val & 0xFFFFFFFF)))
                 blk = sym.Block(labels[i])
                 blk.term = ("br", c, tgt, nxt)
                 self.blocks[labels[i]] = blk
@@ -954,15 +1059,173 @@ class Normalizer:
                 todo.extend([t[2], t[3]])
         return seen
 
+    def fold_long_compares(self):
+        """Fold Clang's 3-block diamond for JVM LCMP: (a == b ? 0 : (a > b ? 1 : -1))."""
+        for a0, b0 in list(self.blocks.items()):
+            t = b0.term
+            if t[0] != "br":
+                continue
+            cc, fl = t[1][1], t[1][2]
+            if cc not in ("e", "ne") or fl is None or fl[0] != "cmp" or fl[1] != 64:
+                continue
+            lhs, rhs = fl[2], fl[3]
+            if not (lhs[0] == "slot" and rhs[0] == "slot"):
+                continue
+            if cc == "ne":
+                ne_lbl, eq_lbl = t[2], t[3]
+            else:
+                eq_lbl, ne_lbl = t[2], t[3]
+            beq, bne = self.blocks.get(eq_lbl), self.blocks.get(ne_lbl)
+            if beq is None or bne is None:
+                continue
+            if beq.term[0] != "jmp" or bne.term[0] != "jmp" or beq.term[1] != bne.term[1]:
+                continue
+            merge_lbl = beq.term[1]
+            if len(beq.effects) != 1 or len(bne.effects) != 1:
+                continue
+            ef_eq, ef_ne = beq.effects[0], bne.effects[0]
+            if ef_eq[0] != "set" or ef_ne[0] != "set" or ef_eq[1] != ef_ne[1]:
+                continue
+            if not (is_c(ef_eq[2]) and ef_eq[2][1] == 0):
+                continue
+            vne = ef_ne[2]
+            if vne[0] == "t":
+                vne = vne[1]
+            if vne[0] != "sel":
+                continue
+            sc, st_, sf_ = vne[1], vne[2], vne[3]
+            if sc[0] != "cond" or sc[2] is None or sc[2][0] != "cmp" or sc[2][1] != 64:
+                continue
+            if (sc[2][2], sc[2][3]) != (lhs, rhs):
+                continue
+            tv = sx(st_[1], 32) if is_c(st_) else None
+            fv = sx(sf_[1], 32) if is_c(sf_) else None
+            if not ((sc[1] == "g" and tv == 1 and fv == -1) or (sc[1] == "l" and tv == -1 and fv == 1)):
+                continue
+            tmp_dst = ef_eq[1]
+            # 替换成 lcmp 写入目标槽
+            b0.effects.append(("set", tmp_dst, ("lcmp", lhs, rhs)))
+            b0.term = ("jmp", merge_lbl)
+            # 若合并块首条就是 dst = tmp_dst，则直接把 lcmp 改写到 dst（避免写入 temp slot）
+            bm = self.blocks.get(merge_lbl)
+            if bm and bm.effects and bm.effects[0][0] == "set" and bm.effects[0][1][0] == "slot" and bm.effects[0][2][0] == "slot" and bm.effects[0][2][1] == tmp_dst[1]:
+                b0.effects[-1] = ("set", bm.effects[0][1], ("lcmp", lhs, rhs))
+                bm.effects = bm.effects[1:]
+
+    def fold_idiv_guards(self):
+        """Fold Clang's INT_MIN / -1 overflow guard before IDIV/IREM/LDIV/LREM (JVM defines MIN/-1 == MIN, MIN%-1 == 0)."""
+        for a0, b0 in list(self.blocks.items()):
+            t = b0.term
+            if t[0] != "br" or t[1][1] != "ne":
+                continue
+            fl = t[1][2]
+            if fl is None or fl[0] != "cmp" or fl[1] not in (32, 64) or not is_c(fl[3]):
+                continue
+            bits = fl[1]
+            if sx(fl[3][1], bits) != -1 or fl[2][0] != "slot":
+                continue
+            b_slot = fl[2]
+            div_lbl, chk2_lbl = t[2], t[3]
+            bdiv = self.blocks.get(div_lbl)
+            bchk2 = self.blocks.get(chk2_lbl)
+            if bdiv is None or bchk2 is None or bdiv.term[0] != "jmp":
+                continue
+            if bchk2.effects or bchk2.term[0] != "br" or bchk2.term[1][1] != "ne":
+                continue
+            fl2 = bchk2.term[1][2]
+            if fl2 is None or fl2[0] != "cmp" or fl2[1] != bits or not is_c(fl2[3]):
+                continue
+            min_val = 1 << (bits - 1)
+            if (fl2[3][1] & mask(bits)) != min_val or fl2[2][0] != "slot":
+                continue
+            if bchk2.term[2] != div_lbl or bchk2.term[3] != bdiv.term[1]:
+                continue
+            if any(
+                ef[0] == "set" and ef[1][0] == "slot" and ef[2][0] == "op" and ef[2][1] in ("sdiv", "srem") and ef[2][3][0] == "slot" and ef[2][4] == b_slot
+                for ef in bdiv.effects
+            ):
+                b0.term = ("jmp", div_lbl)
+
+    def inline_deref_and_gref(self):
+        """将 deref(&slot) 与 newgref(arg) 的返回值直接内联替换为源表达式，消除无意义临时调用结果。"""
+        repl = {}
+        for b in self.blocks.values():
+            env = {}
+            for ef in b.effects:
+                if ef[0] == "set" and ef[1][0] == "slot":
+                    v = ef[2]
+                    if v[0] in ("glob", "c", "ret", "slot", "addr"):
+                        env[ef[1][1]] = v
+                    else:
+                        env.pop(ef[1][1], None)
+                elif ef[0] == "call":
+                    k = kind_of(self.kinds, ef[1])
+                    if k == "deref" and ef[2]:
+                        a0 = ef[2][0]
+                        if a0[0] == "slot" and a0[1] in env:
+                            a0 = env[a0[1]]
+                        if a0[0] == "addr":
+                            repl[ef[3]] = ("slot", a0[1], 64)
+                    elif k == "newgref" and len(ef[2]) >= 2:
+                        # 保留原始栈槽引用，避免被同块 env 展开为已消费的 call result (ret)
+                        repl[ef[3]] = ef[2][1]
+        # 第二遍：针对 deref(&tmp) 且 tmp 刚被 chrono/CurrentTimeMillis 返回值写入的情况，继续穿透到该 call result
+        for b in self.blocks.values():
+            last_slot_val = {}
+            for ef in b.effects:
+                if ef[0] == "set" and ef[1][0] == "slot":
+                    last_slot_val[ef[1][1]] = ef[2]
+                elif ef[0] == "call":
+                    k = kind_of(self.kinds, ef[1])
+                    if k == "deref" and ef[3] in repl:
+                        cur = repl[ef[3]]
+                        if cur[0] == "slot" and cur[1] in last_slot_val:
+                            lv = last_slot_val[cur[1]]
+                            if lv[0] == "ret":
+                                rk = self.rid_kind.get(lv[1], ("?",))[0]
+                                if rk in ("jni", "deref"):
+                                    repl[ef[3]] = lv
+                            elif lv[0] == "slot":
+                                repl[ef[3]] = lv
+        if not repl:
+            return
+        def _fn(x):
+            if x[0] == "ret" and x[1] in repl:
+                cur = repl[x[1]]
+                seen = {x[1]}
+                while cur[0] == "ret" and cur[1] in repl and cur[1] not in seen:
+                    seen.add(cur[1])
+                    cur = repl[cur[1]]
+                return cur
+            return None
+        for b in self.blocks.values():
+            new_effs = []
+            for ef in b.effects:
+                if ef[0] == "set":
+                    new_effs.append(("set", ef[1], subst(ef[2], _fn)))
+                elif ef[0] == "call":
+                    new_effs.append(("call", ef[1], tuple(subst(a, _fn) for a in ef[2]), ef[3]))
+                else:
+                    new_effs.append(ef)
+            b.effects = new_effs
+            if b.term[0] == "br":
+                b.term = ("br", subst(b.term[1], _fn), b.term[2], b.term[3])
+            elif b.term[0] == "ret":
+                b.term = ("ret", subst(b.term[1], _fn))
+
     def run(self):
         self.fold_float_compares()
+        self.fold_long_compares()
         self.prune()
         self.merge_chains()
+        self.fold_long_compares()
+        self.fold_idiv_guards()
         self.extract_indy()
         self.assume_cached = True
         self.prune()
         live = self.reachable()
         self.blocks = {a: b for a, b in self.blocks.items() if a in live}
+        self.inline_deref_and_gref()
         # drop plumbing calls
         for b in self.blocks.values():
             b.effects = [ef for ef in b.effects if not (ef[0] == "call" and kind_of(self.kinds, ef[1]) in PLUMB_KINDS)
@@ -973,6 +1236,8 @@ class Normalizer:
             self.build_defs()
             self.inline_temps()
             self.dead_elim()
+        self.fold_long_compares()
+        self.fold_idiv_guards()
         self.simplify_guarded_instanceof()
         live = self.reachable()
         self.blocks = {a: b for a, b in self.blocks.items() if a in live}
@@ -987,10 +1252,12 @@ class Normalizer:
         return self.blocks
 
     def propagate_local(self):
-        """Block-local forward substitution of temp slots that hold slot-free values (covers multi-def temps)."""
+        """Block-local forward substitution of temp slots (covers slot-free values and pure slot aliases)."""
         simple = {"ret", "c", "glob", "addr", "tmp", "in"}
 
         def is_simple(e):
+            if e[0] == "slot":
+                return True
             ls = []
             leaves(e, ls)
             return all(x[0] in simple for x in ls)
@@ -1013,8 +1280,12 @@ class Normalizer:
                 if ef[0] == "set":
                     val = subst(ef[2], fn)
                     dst = ef[1]
+                    if dst[0] == "slot":
+                        w_off = dst[1]
+                        for k_off in [o for o, (ev, _) in env.items() if sym.uses_slot(ev, w_off)]:
+                            env.pop(k_off, None)
                     if dst[0] == "slot" and self.is_temp(dst[1]):
-                        if is_simple(val):
+                        if is_simple(val) and not sym.uses_slot(val, dst[1]):
                             env[dst[1]] = (val, dst[2])
                         else:
                             env.pop(dst[1], None)
@@ -1023,8 +1294,8 @@ class Normalizer:
                     args = tuple(subst(a, fn) for a in ef[2])
                     for a in ef[2]:
                         if a[0] == "addr":
-                            for off in [o for o in env if a[1] <= o < a[1] + 8]:
-                                env.pop(off)
+                            for off in [o for o, (ev, _) in env.items() if a[1] <= o < a[1] + 8 or sym.uses_slot(ev, a[1])]:
+                                env.pop(off, None)
                     new.append(("call", ef[1], args, ef[3]))
                 else:
                     new.append(ef)
@@ -1142,9 +1413,15 @@ class Normalizer:
                     s = v
                     while s[0] in ("t", "x"):
                         s = s[1]
-                    if fr.is_jv(off) and off in fr.params and s[0] == "slot" and s[1] == fr.params[off]:
-                        i += 1
-                        continue
+                    param_src = fr.params.get(off)
+                    if fr.is_jv(off) and param_src is not None:
+                        if isinstance(param_src, tuple):
+                            if s == param_src:
+                                i += 1
+                                continue
+                        elif s[0] == "slot" and s[1] == param_src:
+                            i += 1
+                            continue
                     if not fr.is_jv(off) and off != fr.ret_off and s[0] == "in":
                         i += 1
                         continue
@@ -1152,9 +1429,8 @@ class Normalizer:
                 i += 1
             b.effects = out
 
-    @staticmethod
-    def is_zero_set(ef, off):
-        return (ef[0] == "set" and ef[1][0] == "slot" and ef[1][1] == off and ef[1][2] == 64 and sym.is_c(ef[2]) and ef[2][1] == 0)
+    def is_zero_set(self, ef, off):
+        return (ef[0] == "set" and ef[1][0] == "slot" and ef[1][1] == off and ef[1][2] == 64 and _is_zero_val(ef[2], self.L))
 
     def used_slots(self):
         used = set()

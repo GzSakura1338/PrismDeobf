@@ -115,6 +115,32 @@ def callees(img: NativeImageView, rva: int) -> list[int]:
     return out
 
 
+def _is_deref_helper(img: NativeImageView, rva: int) -> bool:
+    """识别纯指针解引用辅助函数：mov rax, [arg0]; ret（如 Skidonion 的 jvalue 读取包装）。"""
+    code = img.code(rva)
+    if not (4 <= len(code) <= 32):
+        return False
+    insns = list(sym.cs.disasm(code, rva))
+    if not insns or insns[-1].mnemonic != "ret":
+        return False
+    deref_rcx = False
+    stores_rcx_slot = None
+    for ins in insns:
+        ops = ins.op_str
+        if ins.mnemonic == "mov":
+            if ops.startswith("qword ptr [rbp") and ops.endswith(", rcx"):
+                stores_rcx_slot = ops.split(",", 1)[0].strip()
+            elif ops == "rax, qword ptr [rcx]":
+                deref_rcx = True
+            elif stores_rcx_slot and ops == f"rax, {stores_rcx_slot}":
+                stores_rcx_slot = "rax"
+            elif stores_rcx_slot == "rax" and ops == "rax, qword ptr [rax]":
+                deref_rcx = True
+        elif ins.mnemonic in ("call", "jmp"):
+            return False
+    return deref_rcx
+
+
 def _is_swap_helper(img: NativeImageView, rva: int) -> bool:
     code = img.code(rva)
     if not (24 <= len(code) <= 220):
@@ -244,8 +270,10 @@ def classify_helpers_structural(img: NativeImageView, target_rvas: Sequence[int]
                     kinds[rva] = ["exclear"]
                 elif sn == "FatalError":
                     kinds[rva] = ["exit", "fatal"]
-                elif sn in ("NewGlobalRef", "DeleteLocalRef"):
+                elif sn in ("DeleteLocalRef", "DeleteGlobalRef", "DeleteWeakGlobalRef", "NewLocalRef", "NewWeakGlobalRef"):
                     kinds[rva] = ["plumb"]
+                elif sn == "NewGlobalRef":
+                    kinds[rva] = ["newgref"]
                 else:
                     kinds[rva] = ["jni", sn]
                 continue
@@ -278,10 +306,38 @@ def classify_helpers_structural(img: NativeImageView, target_rvas: Sequence[int]
                     kinds[rva] = ["lazy_class"]
                     continue
 
-            # swap 辅助
+            # swap / deref 辅助
             if not uniq_cals and _is_swap_helper(img, rva):
                 kinds[rva] = ["swap"]
                 continue
+            if not uniq_cals and _is_deref_helper(img, rva):
+                kinds[rva] = ["deref"]
+                continue
+
+            # std::chrono::system_clock::now() / duration_cast<milliseconds>
+            if not cset:
+                code_b = img.code(rva)
+                if b"\x00\x80\xc1\x2a\x21\x4e\x62\xfe" in code_b:
+                    kinds[rva] = ["chrono_now"]
+                    continue
+                if len(uniq_cals) == 1 and uniq_cals[0] in img.funcs and not _slots(uniq_cals[0]):
+                    sub_insns = list(sym.cs.disasm(img.code(uniq_cals[0]), uniq_cals[0]))
+                    has_idiv = any(i.mnemonic == "idiv" for i in sub_insns)
+                    has_1000 = any(i.mnemonic == "mov" and i.op_str.endswith(", 0x3e8") for i in sub_insns)
+                    if has_idiv and has_1000:
+                        kinds[rva] = ["jni", "CurrentTimeMillis"]
+                        continue
+                # fmod / fmodf
+                if not uniq_cals and 120 <= sz <= 600:
+                    fn_insns = list(sym.cs.disasm(code_b, rva))
+                    mns = {i.mnemonic for i in fn_insns}
+                    ops_all = [i.op_str for i in fn_insns]
+                    if "ucomisd" in mns and any("0x7ff" in o for o in ops_all):
+                        kinds[rva] = ["jni", "DRem"]
+                        continue
+                    if "ucomiss" in mns and any("0xff" in o for o in ops_all):
+                        kinds[rva] = ["jni", "FRem"]
+                        continue
 
             # NPE / throw exit 辅助（含 FindClass + ExceptionCheck 但无 NewGlobalRef 缓存）
             if "NewGlobalRef" not in cset and "FindClass" in cset and "ExceptionCheck" in cset:
@@ -339,7 +395,10 @@ def collect_lazy_call_sites(
                 if not k or not k[0].startswith("lazy_"):
                     continue
                 args = [_arg_repr(a) for a in ef[2][:5]]
-                key = (ef[1], json.dumps(args[1:], sort_keys=True) if k[0] != "lazy_class" else json.dumps(args[2:], sort_keys=True))
+                if k[0] == "lazy_class" and len(args) >= 3 and "c" not in args[1]:
+                    key = (ef[1], json.dumps(args[2:], sort_keys=True))
+                else:
+                    key = (ef[1], json.dumps(args[1:], sort_keys=True))
                 seen[key] = (ef[1], k[0], args)
     order = {"lazy_class": 0, "lazy_method": 1, "lazy_smethod": 1, "lazy_field": 1, "lazy_sfield": 1}
     out = [{"fn": a, "kind": kd, "args": ar} for (a, kd, ar) in seen.values()]

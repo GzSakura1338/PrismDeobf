@@ -91,6 +91,11 @@ class Stackifier:
         self.dispatches = []
         self.extra_order = []
         self.try_table = []
+        self.pool_owner = method.get("pool_owner") or "skidonion/vJVcE/___/____"
+        self.pool_fields = set()
+        self.wide_hints = {}
+        self.amb_local_ops = {}
+        self.amb_load_ops = {}
         self.temp_base = frame.local_index(frame.zmin) + 2 if frame.zmin is not None and frame.local0 is not None else 0
         self.entry_stack = {entry: []}
         params, ret = parse_desc(method["desc"])
@@ -133,11 +138,16 @@ class Stackifier:
 
     def widen_null(self, d):
         """A 64-bit zero push is ambiguous (null / long / double): a one-slot gap before depth d means it was a two-slot value."""
-        if self.sp() == d - 1 and self.stk and self.stk[-1].amb and self.stk[-1].t == "A" and self.stk[-1].op is not None \
-                and self.ops[self.stk[-1].op][:2] == ["LDC", "null"]:
+        if self.sp() == d - 1 and self.stk:
             top = self.stk[-1]
-            self.patch(top, "J")
-            top.amb = True
+            if top.amb and top.t == "A" and top.op is not None and self.ops[top.op][:2] == ["LDC", "null"]:
+                self.patch(top, "J")
+                top.amb = True
+                return
+            if top.t == "A" and top.op is not None and self.ops[top.op][0] == "ALOAD":
+                idx = self.ops[top.op][1]
+                if self._upgrade_amb_local(idx, "J"):
+                    top.t = "J"
 
     def entry_end(self, d):
         """End depth of the entry that starts at depth d (None if no entry starts there)."""
@@ -221,30 +231,90 @@ class Stackifier:
         self.stk = list(entry_stack)
 
     # ---- type patching -------------------------------------------------
-    def patch(self, entry, want):
-        """Resolve an ambiguous constant push to the wanted type."""
-        if not entry.amb or entry.op is None:
-            return
-        op = self.ops[entry.op]
+    STORE_OPS = {"I": "ISTORE", "J": "LSTORE", "F": "FSTORE", "D": "DSTORE", "A": "ASTORE"}
+    LOAD_OPS = {"I": "ILOAD", "J": "LLOAD", "F": "FLOAD", "D": "DLOAD", "A": "ALOAD"}
+
+    def _convert_amb_ldc(self, op, want):
         if op[0] != "LDC":
-            return
+            return None
         kind, val = op[1], op[2]
         if kind == "int" and want == "F":
-            op[1:] = ["float", struct.unpack("<f", struct.pack("<I", val & 0xFFFFFFFF))[0]]
-            entry.t = "F"
-        elif kind == "long" and want == "D":
-            op[1:] = ["double", struct.unpack("<d", struct.pack("<Q", val & 0xFFFFFFFFFFFFFFFF))[0]]
-            entry.t = "D"
-        elif kind == "long" and want == "A" and val == 0:
-            op[:] = ["ACONST_NULL"]
-            entry.t = "A"
-        elif kind == "null" and want == "J":
-            op[:] = ["LDC", "long", 0]
-            entry.t = "J"
-        elif kind == "null" and want == "D":
-            op[:] = ["LDC", "double", 0.0]
-            entry.t = "D"
-        entry.amb = False
+            return ["LDC", "float", struct.unpack("<f", struct.pack("<I", val & 0xFFFFFFFF))[0]]
+        if kind == "long" and want == "D":
+            return ["LDC", "double", struct.unpack("<d", struct.pack("<Q", val & 0xFFFFFFFFFFFFFFFF))[0]]
+        if kind == "long" and want == "A" and val == 0:
+            return ["ACONST_NULL"]
+        if kind == "null" and want == "J":
+            return ["LDC", "long", 0]
+        if kind == "null" and want == "D":
+            return ["LDC", "double", 0.0]
+        return None
+
+    def _upgrade_amb_local(self, idx, want):
+        info = self.amb_local_ops.get(idx)
+        if info is None:
+            return False
+        old_t, entries = info
+        if old_t == want:
+            return True
+        converted = []
+        for st_op, const_op in entries:
+            new_c = self._convert_amb_ldc(self.ops[const_op], want)
+            if new_c is None:
+                return False
+            converted.append((st_op, const_op, new_c))
+        for st_op, const_op, new_c in converted:
+            self.ops[const_op][:] = new_c
+            self.ops[st_op][0] = self.STORE_OPS[want]
+        old_load = self.LOAD_OPS[old_t]
+        new_load = self.LOAD_OPS[want]
+        upgraded_loads = set()
+        for lop in self.amb_load_ops.get(idx, []):
+            if self.ops[lop][0] == old_load and self.ops[lop][1] == idx:
+                self.ops[lop][0] = new_load
+                upgraded_loads.add(lop)
+        self.ltypes[idx] = want
+        for snap in self.entry_ltypes.values():
+            if snap.get(idx) == old_t:
+                snap[idx] = want
+        for ent in self.stk:
+            if ent.op in upgraded_loads:
+                ent.t = want
+        if old_t == "A" and want == "J":
+            self.amb_local_ops[idx] = ("J", entries)
+        else:
+            self.amb_local_ops.pop(idx, None)
+            self.amb_load_ops.pop(idx, None)
+        return True
+
+    def _record_or_finalize_amb_local(self, idx, top, st_op):
+        t = top.t
+        if top.amb and top.op is not None and self.ops[top.op][0] == "LDC":
+            info = self.amb_local_ops.get(idx)
+            if info is not None and info[0] == t:
+                info[1].append((st_op, top.op))
+            else:
+                self.amb_local_ops[idx] = (t, [(st_op, top.op)])
+                self.amb_load_ops[idx] = []
+        elif idx in self.amb_local_ops:
+            self.amb_local_ops.pop(idx, None)
+            self.amb_load_ops.pop(idx, None)
+
+    def patch(self, entry, want):
+        """Resolve an ambiguous constant push to the wanted type."""
+        if entry.amb and entry.op is not None:
+            op = self.ops[entry.op]
+            if op[0] != "LDC":
+                return
+            new_op = self._convert_amb_ldc(op, want)
+            if new_op is not None:
+                op[:] = new_op
+                entry.t = want
+            entry.amb = False
+        elif entry.t != want and entry.op is not None and self.ops[entry.op][0] in ("ILOAD", "LLOAD", "ALOAD"):
+            idx = self.ops[entry.op][1]
+            if self._upgrade_amb_local(idx, want):
+                entry.t = want
 
     # ---- pushes --------------------------------------------------------
     def push_const(self, depth, val, bits):
@@ -257,21 +327,33 @@ class Stackifier:
             self.stk.append(Entry("I", i, False))
         else:
             if val == 0:
-                i = self.emit("LDC", "null", 0)
-                self.ops[i] = ["ACONST_NULL"]
-                self.stk.append(Entry("A", i, True))
-                self.ops[i] = ["LDC", "null", 0]
+                hint = self.wide_hints.get(self._cur_push_key()) if hasattr(self, "_cur_push_key") else None
+                if hint in ("J", "D"):
+                    if hint == "J":
+                        i = self.emit("LDC", "long", 0)
+                        self.stk.append(Entry("J", i, False))
+                    else:
+                        i = self.emit("LDC", "double", 0.0)
+                        self.stk.append(Entry("D", i, False))
+                else:
+                    i = self.emit("LDC", "null", 0)
+                    self.stk.append(Entry("A", i, True))
             else:
                 i = self.emit("LDC", "long", sx(val, 64))
                 self.stk.append(Entry("J", i, True))
+
+    def _cur_push_key(self):
+        return (getattr(self, "cur_blk_addr", None), getattr(self, "cur_idx", None))
 
     def push_load(self, depth, idx, bits):
         self.ensure_depth(depth)
         t = self.ltypes.get(idx)
         if t is None or (bits <= 32) != (t in ("I", "F")):
             t = "I" if bits <= 32 else "A"
-        self.emit({"I": "ILOAD", "J": "LLOAD", "F": "FLOAD", "D": "DLOAD", "A": "ALOAD"}[t], idx)
-        self.stk.append(Entry(t))
+        op_i = self.emit(self.LOAD_OPS[t], idx)
+        if idx in self.amb_local_ops:
+            self.amb_load_ops.setdefault(idx, []).append(op_i)
+        self.stk.append(Entry(t, op_i, False))
 
     # ---- stores --------------------------------------------------------
     def do_store(self, idx, expr, bits):
@@ -279,6 +361,8 @@ class Stackifier:
             lhs = self.read(expr[3])
             if lhs is not None and lhs[0] == "loc" and lhs[1] == idx:
                 amount = sx(expr[4][1], 32)
+                self.amb_local_ops.pop(idx, None)
+                self.amb_load_ops.pop(idx, None)
                 self.emit("IINC", idx, amount if expr[1] == "add" else -amount)
                 return
         inner = expr
@@ -293,6 +377,19 @@ class Stackifier:
         r = self.read(expr)
         if r is None or r[0] != "cs":
             r = self.read(inner) if inner is not expr else None
+        if r is not None and r[0] == "c":
+            sbits = 64 if self.ltypes.get(idx) in ("J", "D", "A") or bits == 64 else 32
+            self.push_const(self.sp(), r[1], sbits)
+            top = self.stk[-1]
+            known = self.ltypes.get(idx)
+            if known and top.amb:
+                self.patch(top, known)
+            t = top.t
+            self.pop1()
+            self.ltypes[idx] = t
+            st_op = self.emit(self.STORE_OPS[t], idx)
+            self._record_or_finalize_amb_local(idx, top, st_op)
+            return
         if r is None or r[0] != "cs":
             raise LiftError("store source not a stack slot: %s" % sym.show(expr))
         d = r[1]
@@ -311,7 +408,8 @@ class Stackifier:
         t = top.t
         self.pop1()
         self.ltypes[idx] = t
-        self.emit({"I": "ISTORE", "J": "LSTORE", "F": "FSTORE", "D": "DSTORE", "A": "ASTORE"}[t], idx)
+        st_op = self.emit(self.STORE_OPS[t], idx)
+        self._record_or_finalize_amb_local(idx, top, st_op)
 
     # ---- value computations --------------------------------------------
     def need_top(self, depths):
@@ -394,6 +492,15 @@ class Stackifier:
         op = self.FCONV.get((kind, fb, tb))
         if op is None:
             raise LiftError("float conversion %s %d->%d" % (kind, fb, tb))
+        top = self.stk[-1]
+        if op in ("I2F", "I2D") and top.t == "J":
+            self.emit("L2I")
+        elif op in ("L2F", "L2D") and top.t == "I":
+            self.emit("I2L")
+        elif op in ("F2I", "F2L", "F2D"):
+            self.patch(top, "F")
+        elif op in ("D2I", "D2L", "D2F"):
+            self.patch(top, "D")
         self.emit(op)
         self.stk.pop()
         self.stk.append(Entry({"I2F": "F", "I2D": "D", "L2F": "F", "L2D": "D", "F2D": "D", "D2F": "F", "F2I": "I", "D2I": "I",
@@ -418,10 +525,53 @@ class Stackifier:
         self.stk.pop()
         self.stk.append(Entry("I"))
 
+    def do_lcmp(self, depth, expr):
+        _, a, b = expr
+        ra, rb = self.conv_src(a), self.conv_src(b)
+        ents = self.need_top([ra[1], rb[1]])
+        if ra[1] != depth:
+            raise LiftError("lcmp result depth %d != lhs depth %d" % (depth, ra[1]))
+        self.patch(ents[0], "J")
+        self.patch(ents[1], "J")
+        self.emit("LCMP")
+        self.stk.pop()
+        self.stk.pop()
+        self.stk.append(Entry("I"))
+
+    def _is_global_pool_ld(self, e):
+        return (
+            isinstance(e, tuple)
+            and e[0] == "ld"
+            and len(e) >= 4
+            and isinstance(e[1], tuple)
+            and e[1][0] == "glob"
+            and e[2] == 0
+            and e[3] == 64
+        )
+
+    def _pool_field_name(self, gaddr):
+        fname = "pool_%x" % (gaddr & 0xFFFFFFFF)
+        self.pool_fields.add(fname)
+        return fname
+
     def do_push_expr(self, depth, expr, bits):
         k = expr[0]
+        if k == "lcmp":
+            return self.do_lcmp(depth, expr)
         if k == "fcmp3":
             return self.do_fcmp3(depth, expr)
+        if k == "fop":
+            return self.do_fop(depth, expr)
+        if k == "fx":
+            return self.do_fx(depth, expr)
+        if k == "c" and len(expr) > 2:
+            return self.push_fconst(depth, expr)
+        if self._is_global_pool_ld(expr):
+            self.ensure_depth(depth)
+            fname = self._pool_field_name(expr[1][1])
+            self.emit("GETSTATIC", self.pool_owner, fname, "Ljava/lang/Object;")
+            self.stk.append(Entry("A"))
+            return
         if k == "fop":
             return self.do_fop(depth, expr)
         if k == "fx":
@@ -523,10 +673,16 @@ class Stackifier:
                 elif fb == 32 and tb == 64 and not sg:
                     pass
                 elif fb == 8 and sg:
+                    if t == "J":
+                        ops.append("L2I"); t = "I"
                     ops.append("I2B")
                 elif fb == 16 and sg:
+                    if t == "J":
+                        ops.append("L2I"); t = "I"
                     ops.append("I2S")
                 elif fb == 16 and not sg:
+                    if t == "J":
+                        ops.append("L2I"); t = "I"
                     ops.append("I2C")
                 else:
                     raise LiftError("unsupported extension %s" % (st,))
@@ -535,8 +691,12 @@ class Stackifier:
                 if bits == 32 and t == "J":
                     ops.append("L2I"); t = "I"
                 elif bits == 8:
+                    if t == "J":
+                        ops.append("L2I"); t = "I"
                     ops.append("I2B")
                 elif bits == 16:
+                    if t == "J":
+                        ops.append("L2I"); t = "I"
                     ops.append("I2S")
         for o in ops:
             self.emit(o)
@@ -567,6 +727,11 @@ class Stackifier:
             self.stk.pop()
             self.stk.pop()
             self.stk.append(Entry("J" if obits == 64 else "I"))
+            return
+        if name == "sub" and a is not None and is_c(a) and a[1] == 0:
+            rb = self.conv_src(b)
+            self.settle(rb[1])
+            self.emit("LNEG" if obits == 64 else "INEG")
             return
         if name in ("neg", "not") or b is None:
             ra = self.conv_src(a)
@@ -663,6 +828,8 @@ class Stackifier:
             out.append(("SWAP", lambda E: E[:-2] + [E[-1], E[-2]]))
             if n >= 3 and w[-3] == 1:
                 out.append(("DUP2_X1", lambda E: E[:-3] + [E[-2], E[-1], E[-3], E[-2], E[-1]]))
+                out.append((("DUP2_X1", "POP2"), lambda E: E[:-3] + [E[-2], E[-1], E[-3]]))
+                out.append((("DUP_X2", "POP"), lambda E: E[:-3] + [E[-1], E[-3], E[-2]]))
             if n >= 4 and w[-3] == 1 and w[-4] == 1:
                 out.append(("DUP2_X2", lambda E: E[:-4] + [E[-2], E[-1], E[-4], E[-3], E[-2], E[-1]]))
             if n >= 3 and w[-3] == 2:
@@ -865,6 +1032,9 @@ class Stackifier:
                 raise LiftError("call operand depth %d != %d (stack %s)" % (r[1], cur, [x.t for x in self.stk]))
             self.patch(e, t)
             cur += e.w
+        if ents and ents[-1].t == "J" and types[-1] == "I" and not ents[-1].amb:
+            self.emit("L2I")
+            ents[-1].t = "I"
         for _ in types:
             self.stk.pop()
 
@@ -965,7 +1135,23 @@ class Stackifier:
             self.emit("NEW", c["name"])
             self.stk.append(Entry("A"))
             return 1
-        raise LiftError("NEW result not stored")
+        # 允许 NewObject 结果先暂存于 temp slot，随后再在后几条指令内写入 cs 槽
+        for j in range(i + 1, min(len(effects), i + 5)):
+            ef_j = effects[j]
+            if ef_j[0] == "set" and ef_j[1][0] == "slot" and self.slot_kind(ef_j[1][1]) == "cs":
+                v = ef_j[2]
+                while isinstance(v, tuple) and v[0] in ("t", "x"):
+                    v = v[1]
+                if v[0] == "ret" and v[1] == rid:
+                    self.ensure_depth(self.fr.depth(ef_j[1][1]))
+                    self.emit("NEW", c["name"])
+                    self.stk.append(Entry("A"))
+                    return 0
+        # 兜底：若下一条未直接写 cs，则压入当前栈顶并标记 deferred，待后续读取 slot_copy
+        self.emit("NEW", c["name"])
+        self.stk.append(Entry("A"))
+        self.pending_new = rid
+        return 0
 
     def j_getfield(self, name, args, rid, effects, i):
         fid = self.ident.get(args[2][1], "fid")
@@ -1016,15 +1202,41 @@ class Stackifier:
         if buf[0] != "addr":
             raise LiftError("array region buffer is not a stack slot")
         ra, ri = self.read(args[1]), self.read(args[2])
-        if ra is None or ri is None or ra[0] != "cs" or ri[0] != "cs" or self.slot_kind(buf[1]) != "cs":
+        if ra is None or ri is None or ra[0] != "cs" or ri[0] != "cs":
             raise LiftError("array store operands not on the stack")
-        dv = self.fr.depth(buf[1])
-        ents = self.need_top([ra[1], ri[1], dv])
-        self.patch(ents[2], vt)
-        for _ in range(3):
-            self.stk.pop()
-        self.emit(code + "ASTORE")
-        return 0
+        if self.slot_kind(buf[1]) == "cs":
+            dv = self.fr.depth(buf[1])
+            ents = self.need_top([ra[1], ri[1], dv])
+            self.patch(ents[2], vt)
+            for _ in range(3):
+                self.stk.pop()
+            self.emit(code + "ASTORE")
+            return 0
+        # Clang 可能把 char/byte/int 元素先写入未对齐的栈临时槽 S[a6]:16，再传入 &S[a6]
+        src_expr = None
+        for k_idx in range(i - 1, -1, -1):
+            ef_p = effects[k_idx]
+            if ef_p[0] == "set" and ef_p[1][0] == "slot" and ef_p[1][1] == buf[1]:
+                src_expr = ef_p[2]
+                break
+        if src_expr is not None:
+            sr = self.read(src_expr)
+            if sr is not None and sr[0] == "cs":
+                ents = self.need_top([ra[1], ri[1], sr[1]])
+                self.patch(ents[2], vt)
+                for _ in range(3):
+                    self.stk.pop()
+                self.emit(code + "ASTORE")
+                return 0
+            if sr is not None and sr[0] == "c":
+                self.need_top([ra[1], ri[1]])
+                self.push_const(self.sp(), sr[1], 64 if vt == "J" else 32)
+                self.patch(self.stk[-1], vt)
+                for _ in range(3):
+                    self.stk.pop()
+                self.emit(code + "ASTORE")
+                return 0
+        raise LiftError("array store operands not on the stack")
 
     def j_BAStore(self, name, args, rid, effects, i):
         self.pop_operands(1, ["I", "I"], [args[1], args[2], args[3]])
@@ -1050,10 +1262,36 @@ class Stackifier:
         if r is not None and r[0] == "loc":
             self.emit("ALOAD", r[1])
             self.emit("ATHROW")
+            self.block_returned = True
             return 0
         self.pop_operands(1, [], [args[1]])
         self.emit("ATHROW")
+        self.block_returned = True
         return 0
+
+    def j_MonitorEnter(self, name, args, rid, effects, i):
+        self.pop_operands(1, [], [args[1]])
+        self.emit("MONITORENTER")
+        return 0
+
+    def j_MonitorExit(self, name, args, rid, effects, i):
+        self.pop_operands(1, [], [args[1]])
+        self.emit("MONITOREXIT")
+        return 0
+
+    def j_CurrentTimeMillis(self, name, args, rid, effects, i):
+        self.emit("INVOKE", "STATIC", "java/lang/System", "currentTimeMillis", "()J")
+        return self.consume_result(rid, "J", effects, i)
+
+    def j_DRem(self, name, args, rid, effects, i):
+        self.pop_operands(0, ["D", "D"], list(args[:2]))
+        self.emit("DREM")
+        return self.consume_result(rid, "D", effects, i)
+
+    def j_FRem(self, name, args, rid, effects, i):
+        self.pop_operands(0, ["F", "F"], list(args[:2]))
+        self.emit("FREM")
+        return self.consume_result(rid, "F", effects, i)
 
     def j_SetObjectArrayElement(self, name, args, rid, effects, i):
         self.pop_operands(3, [], [args[1], args[2], args[3]])
@@ -1169,6 +1407,11 @@ class Stackifier:
             if self.sp() - top.w != ra[1]:
                 raise LiftError("branch operand not at top")
             if bits == 64:
+                if top.t == "J":
+                    self.emit("LCONST_0")
+                    self.emit("LCMP")
+                    self.pop1()
+                    return CC_IF[cc]
                 op = {"e": "IFNULL", "ne": "IFNONNULL"}.get(cc)
                 if op is None:
                     raise LiftError("64-bit compare cc %s" % cc)
@@ -1185,9 +1428,27 @@ class Stackifier:
             else:
                 self.push_load(self.sp(), rb[1], bits)
             rb = ("cs", self.sp() - 1, bits)
+        if bits == 64 and rb[0] == "c":
+            self.settle(ra[1])
+            top = self.stk[-1]
+            if self.sp() - top.w != ra[1]:
+                raise LiftError("branch operand not at top")
+            if top.t == "J":
+                self.push_const(self.sp(), rb[1], 64)
+                self.emit("LCMP")
+                self.stk.pop()
+                self.stk.pop()
+                return CC_IF[cc]
         if rb[0] == "cs":
             ents = self.need_top([ra[1], rb[1]])
             if bits == 64:
+                if ents[0].t == "J" or ents[1].t == "J":
+                    self.patch(ents[0], "J")
+                    self.patch(ents[1], "J")
+                    self.emit("LCMP")
+                    self.stk.pop()
+                    self.stk.pop()
+                    return CC_IF[cc]
                 op = {"e": "IF_ACMPEQ", "ne": "IF_ACMPNE"}.get(cc)
                 if op is None:
                     raise LiftError("64-bit compare cc %s" % cc)
@@ -1306,6 +1567,7 @@ class Stackifier:
             self.call_range = None
             self.call_end = -1
             self.block_returned = False
+            self.cur_blk_addr = a
             try:
                 self.run_block(blk)
             except LiftError as ex:
@@ -1327,8 +1589,31 @@ class Stackifier:
                 if s not in self.entry_stack:
                     self.entry_stack[s] = trimmed
                 elif [e.w for e in self.entry_stack[s]] != [e.w for e in trimmed]:
-                    errors.append((a, "stack shape mismatch entering %x: have %s, edge brings %s" % (
-                        s, [(e.t, e.w) for e in self.entry_stack[s]], [(e.t, e.w) for e in trimmed])))
+                    have = self.entry_stack[s]
+                    resolved_amb = False
+                    if len(have) == len(trimmed):
+                        resolved_amb = True
+                        need_rerun = False
+                        for h, tr in zip(have, trimmed):
+                            if h.w == tr.w:
+                                continue
+                            if tr.amb and tr.t == "A" and tr.w == 1 and tr.w != h.w and h.t in ("J", "D"):
+                                self.patch(tr, h.t)
+                                if tr.op is not None and s == t[1]:
+                                    pass
+                            elif h.amb and h.t == "A" and h.w == 1 and tr.t in ("J", "D"):
+                                self.patch(h, tr.t)
+                                if s in done:
+                                    need_rerun = True
+                            else:
+                                resolved_amb = False
+                                break
+                        if resolved_amb and need_rerun and not getattr(self, "_reran_wide", False):
+                            # 记录提示后整体重跑一次（仅触发于极少数 0/0L 跨边合流函数）
+                            self._need_wide_rerun = True
+                    if not resolved_amb:
+                        errors.append((a, "stack shape mismatch entering %x: have %s, edge brings %s" % (
+                            s, [(e.t, e.w) for e in have], [(e.t, e.w) for e in trimmed])))
                 order.append(s)
         self.build_try_table()
         return self.ops, errors
@@ -1412,18 +1697,49 @@ class Stackifier:
                     j += 1
                 sol = self.explain_run(steps)
                 if sol is None:
+                    for cand_idx in range(len(self.stk) - 1, -1, -1):
+                        cand = self.stk[cand_idx]
+                        if cand.amb and cand.t == "A" and cand.op is not None and self.ops[cand.op][:2] == ["LDC", "null"]:
+                            trial_stk = list(self.stk)
+                            trial_stk[cand_idx] = Entry("J", cand.op, True)
+                            if self.explain_run(steps, stk=trial_stk) is not None:
+                                self.patch(cand, "J")
+                                cand.amb = True
+                                sol = self.explain_run(steps)
+                                break
+                if sol is None:
                     raise LiftError("stack permutation not recognised: %s stack %s at %s" % (
                         steps, [(e.t, e.w) for e in self.stk], [sym.show_effect(x) for x in effects[i:j]]))
                 for npop, name, newents in sol:
                     for _ in range(npop):
                         e = self.pop1()
                         self.emit("POP2" if e.w == 2 else "POP")
-                    self.emit(name)
+                    if isinstance(name, tuple):
+                        for sub_op in name:
+                            self.emit(sub_op)
+                    else:
+                        self.emit(name)
                     self.stk = self.rebuild_stack(npop, newents)
                 i = j
                 continue
             if k == "set":
                 dst, expr = ef[1], ef[2]
+                if self._is_global_pool_ld(dst):
+                    fname = self._pool_field_name(dst[1][1])
+                    r = self.read(expr)
+                    if r is not None and r[0] == "cs":
+                        self.settle(r[1])
+                        self.pop1()
+                    elif r is not None and r[0] == "loc":
+                        self.push_load(self.sp(), r[1], 64)
+                        self.pop1()
+                    elif r is not None and r[0] == "c" and r[1] == 0:
+                        self.emit("ACONST_NULL")
+                    else:
+                        raise LiftError("pool store source not a stack slot: %s" % sym.show(expr))
+                    self.emit("PUTSTATIC", self.pool_owner, fname, "Ljava/lang/Object;")
+                    i += 1
+                    continue
                 if dst[0] != "slot":
                     raise LiftError("store to %s" % dst[0])
                 off, bits = dst[1], dst[2]
@@ -1437,12 +1753,47 @@ class Stackifier:
                 elif sk == "cs":
                     self.do_push_expr(self.fr.depth(off), expr, bits)
                 else:
+                    if expr[0] == "lcmp":
+                        # 临时槽接收 LCMP 结果时先压栈执行 LCMP，再存入合成局部变量
+                        ra, rb = self.conv_src(expr[1]), self.conv_src(expr[2])
+                        ents = self.need_top([ra[1], rb[1]])
+                        self.patch(ents[0], "J")
+                        self.patch(ents[1], "J")
+                        self.emit("LCMP")
+                        self.stk.pop()
+                        self.stk.pop()
+                        self.stk.append(Entry("I"))
+                        idx = self.temp_locals.get(off)
+                        if idx is None:
+                            idx = self.temp_base + 2 * len(self.temp_locals)
+                            self.temp_locals[off] = idx
+                        self.ltypes[idx] = "I"
+                        self.emit("ISTORE", idx)
+                        self.stk.pop()
+                        i += 1
+                        continue
                     self.do_temp_store(off, bits, expr)
                 i += 1
             elif k == "call":
                 consumed = self.do_call(ef, effects, i)
                 i += 1 + consumed
                 self.call_end = i
+                if self.block_returned:
+                    while i < len(effects) and effects[i][0] == "exc":
+                        ex_ef = effects[i]
+                        gap = effects[self.call_end:i]
+                        if 0 <= i - self.call_end <= 3 and self.call_range is not None and not any(
+                                x[0] == "set" and x[1][0] == "slot" and self.slot_kind(x[1][1]) == "loc" for x in gap):
+                            rng = self.call_range
+                            self.emit("EXC", ex_ef[1], rng[0], rng[1], rng[2])
+                            for _, h in self.dispatches[ex_ef[1]]:
+                                if h not in self.entry_stack:
+                                    self.entry_stack[h] = [Entry("A")]
+                                    self.entry_ltypes.setdefault(h, dict(self.ltypes))
+                                    self.extra_order.append(h)
+                        i += 1
+                    returned = True
+                    break
             elif k == "exc":
                 gap = effects[self.call_end:i] if self.call_end >= 0 else []
                 if 0 <= i - self.call_end <= 3 and self.call_range is not None and not any(
@@ -1508,6 +1859,20 @@ class Stackifier:
             self.pending_ret = None
             return
         r = self.read(expr)
+        if r is not None and r[0] == "c":
+            bits = 64 if self.ret in ("J", "D", "A") else 32
+            self.push_const(self.sp(), r[1], bits)
+            top = self.stk[-1]
+            self.patch(top, self.ret)
+            self.emit({"I": "IRETURN", "J": "LRETURN", "F": "FRETURN", "D": "DRETURN", "A": "ARETURN"}[self.ret])
+            self.stk.pop()
+            return
+        if r is not None and r[0] == "loc":
+            self.push_load(self.sp(), r[1], 64 if self.ret in ("J", "D", "A") else 32)
+            self.patch(self.stk[-1], self.ret)
+            self.emit({"I": "IRETURN", "J": "LRETURN", "F": "FRETURN", "D": "DRETURN", "A": "ARETURN"}[self.ret])
+            self.stk.pop()
+            return
         if r is None or r[0] != "cs":
             raise LiftError("return value not a stack slot: %s" % sym.show(expr))
         self.settle(r[1])

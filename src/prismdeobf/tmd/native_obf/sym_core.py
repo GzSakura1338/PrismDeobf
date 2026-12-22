@@ -501,7 +501,7 @@ class Lifter:
                     else:
                         term = ("br", ("cond", cc, flags), target, ci.next)
                 elif mn == "ret":
-                    term = ("ret", getreg(0, 64))
+                    term = ("ret", getreg(0, 64), xregs.get(0))
                 elif mn in ("int3", "ud2"):
                     term = ("trap",)
                 elif mn in ("movss", "movsd", "movaps", "movups", "movapd", "movdqa", "movdqu", "movlpd", "movhpd", "movq", "movd",

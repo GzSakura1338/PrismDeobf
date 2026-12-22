@@ -289,6 +289,38 @@ class TestTmdAndJValue(unittest.TestCase):
         self.assertEqual(res.reason, StopReason.RETURNED)
         self.assertEqual(res.return_value, 0x1337)
 
+        # 回归测试：VEH 不修改 CONTEXT.Rip 直接返回 EXCEPTION_CONTINUE_EXECUTION 时，
+        # 应精确回到 call RaiseException 返回地址，而非被 syscall 指令长度 (+2) 推入内嵌 0xCC 字节。
+        _sess2, emu2, os_env2 = _new_x64_session()
+        code2_va = 0x180020000
+        emu2.memory.map(code2_va, 0x2000, MemProt.RWX, label="test_raise_rip")
+        exp_raise2 = os_env2.lookup_export("kernel32.dll", "RaiseException")
+        exp_addveh2 = os_env2.lookup_export("kernel32.dll", "AddVectoredExceptionHandler")
+        assert exp_raise2 and exp_addveh2
+        veh2_va = code2_va + 0x400
+        veh2_code = _asm("mov eax, 0xFFFFFFFF; ret", veh2_va)
+        main2_code = _asm(f"""
+            sub rsp, 0x38
+            mov rcx, 1
+            mov rdx, {veh2_va}
+            mov rax, {exp_addveh2}
+            call rax
+            mov ecx, 0xC000008E
+            xor edx, edx
+            xor r8d, r8d
+            xor r9d, r9d
+            mov rax, {exp_raise2}
+            call rax
+            mov eax, 0x1122CC33
+            add rsp, 0x38
+            ret
+        """, code2_va)
+        emu2.memory.write(code2_va, main2_code)
+        emu2.memory.write(veh2_va, veh2_code)
+        res2 = emu2.call(code2_va, (), budget=ExecBudget(max_instructions=200_000, max_wall_seconds=5.0))
+        self.assertEqual(res2.reason, StopReason.RETURNED)
+        self.assertEqual(res2.return_value, 0x1122CC33)
+
     def test_tmd_unpack_oep_iat_map_and_clean_pe_rebuild(self) -> None:
         raw_pe, text_rva, iat_rva, plain_len = _build_synthetic_tmd_pe64()
         with tempfile.TemporaryDirectory() as td:
@@ -736,6 +768,288 @@ class TestTmdAndJValue(unittest.TestCase):
                 )
                 self.assertIn("BRIDGE_OK", run.stdout)
                 self.assertIn("verifiedTraces=2", run.stdout)
+
+    def test_stackifier_amb_local_upgrades_and_reuse_safety(self) -> None:
+        from prismdeobf.tmd.native_obf.normalize_core import Frame
+        from prismdeobf.tmd.native_obf.stackify_core import Ident, Stackifier
+        from prismdeobf.tmd.native_obf.sym_core import Block
+
+        def _make_st(desc: str, static: bool = True) -> Stackifier:
+            fr = Frame()
+            fr.zmin = 0x10
+            fr.zmax = 0x40
+            fr.local0 = 0x20
+            fr.ret_off = 0x08 if not desc.endswith(")V") else None
+            method = {"cls": "com/demo/T", "name": "f", "desc": desc, "static": static, "rva": 0x1000}
+            return Stackifier({}, 0x1000, fr, method, Ident({}), {})
+
+        # 1) int 常量存入局部后再用于 FMUL 和 FRETURN，应联动升级 LDC/ISTORE/ILOAD
+        b0 = Block(0x1000)
+        b0.effects = [
+            ("set", ("slot", 0x20, 32), ("t", ("c", 0x3F800000), 32)),
+            ("set", ("slot", 0x40, 32), ("slot", 0x20, 32)),
+            ("set", ("slot", 0x38, 32), ("c", 0x40000000)),
+            ("set", ("slot", 0x40, 32), ("fop", "mul", 32, ("slot", 0x40, 32), ("slot", 0x38, 32))),
+            ("set", ("slot", 0x08, 32), ("slot", 0x20, 32)),
+        ]
+        b0.term = ("ret", ("slot", 0x08, 32))
+        st_f = _make_st("()F")
+        st_f.blocks = {0x1000: b0}
+        ops, errs = st_f.run()
+        self.assertEqual(errs, [])
+        self.assertEqual(ops[1][0], "LDC")
+        self.assertEqual(ops[1][1], "float")
+        self.assertAlmostEqual(ops[1][2], 1.0)
+        self.assertEqual(ops[2], ["FSTORE", 0])
+        self.assertEqual(ops[3], ["FLOAD", 0])
+        self.assertIn(["FLOAD", 0], ops)
+        self.assertIn(["FRETURN"], ops)
+
+        # 2) long 常量 (Double.MAX_VALUE bits) 存入局部后与 double 做 DCMPG，应联动升级
+        b1 = Block(0x1000)
+        dmax_bits = 0x7FEFFFFFFFFFFFFF
+        b1.effects = [
+            ("set", ("slot", 0x20, 64), ("t", ("c", dmax_bits), 64)),
+            ("set", ("slot", 0x40, 64), ("slot", 0x20, 64)),
+            ("set", ("slot", 0x30, 64), ("c", 0x4000000000000000, "f64")),
+            ("set", ("slot", 0x40, 32), ("fcmp3", "G", 64, ("slot", 0x40, 64), ("slot", 0x30, 64))),
+            ("set", ("slot", 0x08, 32), ("slot", 0x40, 32)),
+        ]
+        b1.term = ("ret", ("slot", 0x08, 32))
+        st_d = _make_st("()I")
+        st_d.blocks = {0x1000: b1}
+        ops_d, errs_d = st_d.run()
+        self.assertEqual(errs_d, [])
+        self.assertEqual(ops_d[1][1], "double")
+        self.assertEqual(ops_d[2], ["DSTORE", 0])
+        self.assertEqual(ops_d[3], ["DLOAD", 0])
+        self.assertIn(["DCMPG"], ops_d)
+
+        # 3) null(0) 宽化为 long 0 后再在 DCMPG 中升级为 double 0.0
+        st_n = _make_st("()I")
+        st_n.new_stack([])
+        st_n.do_store(0, ("t", ("c", 0), 64), 64)
+        st_n.push_load(0, 0, 64)
+        st_n.widen_null(2)
+        self.assertEqual(st_n.ops[0], ["LDC", "long", 0])
+        self.assertEqual(st_n.ops[1], ["LSTORE", 0])
+        self.assertEqual(st_n.ops[2], ["LLOAD", 0])
+        st_n.patch(st_n.stk[-1], "D")
+        self.assertEqual(st_n.ops[0], ["LDC", "double", 0.0])
+        self.assertEqual(st_n.ops[1], ["DSTORE", 0])
+        self.assertEqual(st_n.ops[2], ["DLOAD", 0])
+
+        # 4) 不相交分支复用局部槽时，do_store 覆盖不得反向修改前一分支类型
+        st_r = _make_st("()V")
+        st_r.new_stack([])
+        st_r.do_store(1, ("t", ("c", 0), 32), 32)
+        self.assertEqual(st_r.ops[0][:2], ["LDC", "int"])
+        self.assertEqual(st_r.ops[1], ["ISTORE", 1])
+        st_r.push_load(0, 1, 32)
+        st_r.pop1()
+        st_r.stk.append(type(st_r.stk[0])("F") if st_r.stk else __import__("prismdeobf.tmd.native_obf.stackify_core", fromlist=["Entry"]).Entry("F"))
+        st_r.do_store(1, ("slot", 0x40, 32), 32)
+        self.assertEqual(st_r.ops[0][:2], ["LDC", "int"])
+        self.assertEqual(st_r.ops[1], ["ISTORE", 1])
+        self.assertEqual(st_r.ops[2], ["ILOAD", 1])
+        self.assertEqual(st_r.ops[3], ["FSTORE", 1])
+
+    def test_stackifier_narrowing_fx_pop_throw_and_dup2x1_widen(self) -> None:
+        from prismdeobf.tmd.native_obf.normalize_core import Frame
+        from prismdeobf.tmd.native_obf.stackify_core import Entry, Ident, Stackifier
+        from prismdeobf.tmd.native_obf.sym_core import Block
+
+        fr = Frame()
+        fr.zmin = 0x10
+        fr.zmax = 0x40
+        fr.local0 = 0x20
+        fr.ret_off = 0x08
+        cache = {
+            "100": {"kind": "mid", "cls": "com/demo/A", "name": "m", "sig": "(I)V", "static": True},
+        }
+        kinds = {0x900: ["jni", "Throw"], 0x901: ["jni", "CallStaticVoidMethodV"]}
+        method = {"cls": "com/demo/A", "name": "f", "desc": "()V", "static": True, "rva": 0x1000}
+
+        # 1) do_conv: J 窄化到 byte 需先 L2I 再 I2B
+        st = Stackifier({}, 0x1000, fr, method, Ident(cache), kinds)
+        st.new_stack([Entry("J")])
+        st.do_conv(0, ("t", ("slot", 0x40, 64), 8))
+        self.assertEqual(st.ops, [["L2I"], ["I2B"]])
+        self.assertEqual(st.stk[0].t, "I")
+
+        # 2) do_fx: J 转 I2D 需先 L2I 再 I2D
+        st2 = Stackifier({}, 0x1000, fr, method, Ident(cache), kinds)
+        st2.new_stack([Entry("J")])
+        st2.do_fx(0, ("fx", "i2f", ("slot", 0x40, 64), 32, 64))
+        self.assertEqual(st2.ops, [["L2I"], ["I2D"]])
+        self.assertEqual(st2.stk[0].t, "D")
+
+        # 3) pop_operands: 栈顶非 amb 的 J 传给 I 参数需先 L2I
+        st3 = Stackifier({}, 0x1000, fr, method, Ident(cache), kinds)
+        st3.new_stack([Entry("J")])
+        st3.pop_operands(0, ["I"], [("slot", 0x40, 64)])
+        self.assertEqual(st3.ops, [["L2I"]])
+        self.assertEqual(st3.stk, [])
+
+        # 4) j_Throw: 发射 ATHROW 后置 block_returned=True，抑制死出边但保留紧邻 exc
+        b0 = Block(0x1000)
+        b0.effects = [
+            ("set", ("slot", 0x40, 64), ("c", 0)),
+            ("call", 0x900, [("in", "rcx"), ("slot", 0x40, 64)], "r1"),
+            ("exc", 0),
+            ("set", ("slot", 0x40, 32), ("c", 123)),
+        ]
+        b0.term = ("jmp", 0x2000)
+        b_dead = Block(0x2000)
+        b_dead.effects = []
+        b_dead.term = ("ret", None)
+        b_h = Block(0x3000)
+        b_h.effects = []
+        b_h.term = ("ret", None)
+        st4 = Stackifier({0x1000: b0, 0x2000: b_dead, 0x3000: b_h}, 0x1000, fr, method, Ident(cache), kinds)
+        st4.dispatches = [[("java/lang/Throwable", 0x3000)]]
+        ops4, errs4 = st4.run()
+        self.assertEqual(errs4, [])
+        self.assertIn(["ATHROW"], ops4)
+        self.assertNotIn(["LDC", "int", 123], ops4)
+        self.assertNotIn(["GOTO", 0x2000], ops4)
+        self.assertEqual(len(st4.try_table), 1)
+        self.assertEqual(st4.try_table[0][2], 0x3000)
+
+        # 5) amb null 宽化识别 DUP2_X1（模拟 obj.a = obj.b = 0.0）
+        fr5 = Frame()
+        fr5.zmin = 0x08
+        fr5.zmax = 0x40
+        fr5.local0 = 0x08
+        fr5.ret_off = None
+        b5 = Block(0x1000)
+        b5.effects = [
+            ("set", ("slot", 0x40, 64), ("slot", 0x08, 64)),
+            ("set", ("slot", 0x38, 64), ("slot", 0x08, 64)),
+            ("set", ("slot", 0x30, 64), ("c", 0)),
+            # 5 步 DUP2_X1: depth 4<-2, 5<-3, 3<-1, 2<-5, 1<-4
+            ("set", ("slot", 0x20, 64), ("slot", 0x30, 64)),
+            ("set", ("slot", 0x18, 64), ("slot", 0x28, 64)),
+            ("set", ("slot", 0x28, 64), ("slot", 0x38, 64)),
+            ("set", ("slot", 0x30, 64), ("slot", 0x18, 64)),
+            ("set", ("slot", 0x38, 64), ("slot", 0x20, 64)),
+        ]
+        b5.term = ("ret", None)
+        st5 = Stackifier({0x1000: b5}, 0x1000, fr5, {"cls": "com/demo/A", "name": "f", "desc": "(Ljava/lang/Object;)V", "static": True, "rva": 0x1000}, Ident({}), {})
+        ops5, errs5 = st5.run()
+        self.assertEqual(errs5, [])
+        self.assertIn(["LDC", "long", 0], ops5)
+        self.assertIn(["DUP2_X1"], ops5)
+        # 第一次 patch 为 D 时，DUP2_X1 共享的 amb 条目同步升级
+        st5.patch(st5.stk[-1], "D")
+        self.assertIn(["LDC", "double", 0.0], ops5)
+        self.assertEqual(st5.stk[-1].t, "D")
+        self.assertEqual(st5.stk[-3].t, "D")
+
+    def test_native_obf_helpers_and_normalizer_extensions(self) -> None:
+        from prismdeobf.tmd.native_obf.helpers import NativeImageView, classify_helpers_structural
+        from prismdeobf.tmd.native_obf.normalize_core import Normalizer, detect_frame
+        from prismdeobf.tmd.native_obf.sym_core import Block
+
+        jni = JniHostAbi()
+        off_del_g = jni.vtable_offset("DeleteGlobalRef")
+        blobs: dict[int, bytes] = {}
+        funcs: dict[int, int] = {}
+
+        def _put(rva: int, code: bytes) -> None:
+            blobs[rva] = code
+            funcs[rva] = rva + len(code)
+
+        # DeleteGlobalRef -> plumb
+        _put(0x1000, _asm(f"mov rax, qword ptr [rcx]; jmp qword ptr [rax + {off_del_g}]", 0x1000))
+        # deref helper: 栈槽保存 rcx 后解引用返回（避开 <= 8 字节 stackcheck 判定）
+        _put(0x1100, _asm("mov qword ptr [rbp + 0x10], rcx; mov rax, qword ptr [rbp + 0x10]; mov rax, qword ptr [rax]; ret", 0x1100))
+        # CurrentTimeMillis: wrapper 调用含 idiv + 0x3e8 的子函数
+        _put(0x1200, _asm("call 0x1240; ret", 0x1200))
+        _put(0x1240, _asm("mov eax, 0x3e8; mov rcx, rax; cqo; idiv rcx; ret", 0x1240))
+        # DRem (fmod): 无 callee, 120..600 字节, 含 ucomisd 与 0x7ff 常量
+        drem_core = _asm("ucomisd xmm0, xmm1; mov rax, 0x7ff0000000000000; ret", 0x1300)
+        _put(0x1300, drem_core + b"\x90" * (140 - len(drem_core)))
+
+        def _reader(rva: int, sz: int) -> bytes:
+            for base, data in blobs.items():
+                if base <= rva < base + len(data):
+                    return data[rva - base:rva - base + sz]
+            return b"\x00" * sz
+
+        img = NativeImageView(_reader, funcs)
+        kinds = classify_helpers_structural(img, [0x1000, 0x1100, 0x1200, 0x1300])
+        self.assertEqual(kinds[0x1000], ["plumb"])
+        self.assertEqual(kinds[0x1100], ["deref"])
+        self.assertEqual(kinds[0x1200], ["jni", "CurrentTimeMillis"])
+        self.assertEqual(kinds[0x1300], ["jni", "DRem"])
+
+        # detect_frame: 支持 < 0x20 清零段、.rdata 全零 64 位常量与 xmm0 返回槽
+        class _DummyLifter:
+            rodata_ranges = ((0x5000, 0x5100),)
+            @staticmethod
+            def static_reader(addr: int, n: int) -> int:
+                return 0 if addr == 0x5010 else 1
+
+        bf = Block(0x2000)
+        bf.effects = [
+            ("set", ("slot", 0x18, 64), ("glob", 0x5010, 64)),
+            ("set", ("slot", 0x10, 64), ("c", 0)),
+        ]
+        bf.term = ("ret", ("c", 0), ("slot", 0x08, 64))
+        fr = detect_frame({0x2000: bf}, 0x2000, 0, False, lifter=_DummyLifter())
+        self.assertEqual(fr.ret_off, 0x08)
+        self.assertEqual((fr.zmin, fr.zmax), (0x10, 0x18))
+
+        # fold_long_compares
+        b0, beq, bne, bm = Block(0x10), Block(0x20), Block(0x30), Block(0x40)
+        lhs, rhs, tmp, dst = ("slot", 0x40, 64), ("slot", 0x30, 64), ("slot", 0x08, 32), ("slot", 0x40, 32)
+        b0.term = ("br", ("cond", "e", ("cmp", 64, lhs, rhs)), 0x20, 0x30)
+        beq.effects = [("set", tmp, ("c", 0))]
+        beq.term = ("jmp", 0x40)
+        bne.effects = [("set", tmp, ("sel", ("cond", "g", ("cmp", 64, lhs, rhs)), ("c", 1), ("c", -1)))]
+        bne.term = ("jmp", 0x40)
+        bm.effects = [("set", dst, tmp)]
+        bm.term = ("ret", None)
+        norm = Normalizer(_DummyLifter(), {0x10: b0, 0x20: beq, 0x30: bne, 0x40: bm}, 0x10, {}, fr)
+        norm.fold_long_compares()
+        self.assertEqual(b0.effects[-1], ("set", dst, ("lcmp", lhs, rhs)))
+        self.assertEqual(b0.term, ("jmp", 0x40))
+
+        # fold_idiv_guards
+        g0, g1, g2, g3 = Block(0x100), Block(0x110), Block(0x120), Block(0x130)
+        a_s, b_s = ("slot", 0x40, 32), ("slot", 0x38, 32)
+        g0.term = ("br", ("cond", "ne", ("cmp", 32, b_s, ("c", -1))), 0x120, 0x110)
+        g1.term = ("br", ("cond", "ne", ("cmp", 32, a_s, ("c", 0x80000000))), 0x120, 0x130)
+        g2.effects = [("set", a_s, ("op", "sdiv", 32, a_s, b_s))]
+        g2.term = ("jmp", 0x130)
+        g3.term = ("ret", None)
+        norm_div = Normalizer(_DummyLifter(), {0x100: g0, 0x110: g1, 0x120: g2, 0x130: g3}, 0x100, {}, fr)
+        norm_div.fold_idiv_guards()
+        self.assertEqual(g0.term, ("jmp", 0x120))
+
+        # 32 位 switch_key（add32/sub32）
+        sw_expr = ("op", "sub", 32, ("slot", 0x40, 32), ("c", 5))
+        sw_b = Block(0x200)
+        sw_b.term = ("ret", None)
+        norm_sw = Normalizer(_DummyLifter(), {0x200: sw_b}, 0x200, {}, fr)
+        self.assertEqual(norm_sw.switch_key(sw_expr), (5, ("slot", 0x40, 32)))
+        self.assertEqual(norm_sw.switch_key(("op", "add", 32, ("slot", 0x40, 32), ("c", -3))), (3, ("slot", 0x40, 32)))
+
+    def test_win64_srwlock_and_crt_exit_handlers(self) -> None:
+        from prismdeobf.runtime.os import Win64PeOsEnv
+        os_env = Win64PeOsEnv(probe_host_ntdll=False)
+        for mod in ("kernel32.dll", "ntdll.dll"):
+            for sym_name in (
+                "RtlInitializeSRWLock",
+                "RtlAcquireSRWLockExclusive",
+                "RtlReleaseSRWLockExclusive",
+                "RtlAcquireSRWLockShared",
+                "RtlReleaseSRWLockShared",
+            ):
+                self.assertIn((mod, sym_name), os_env._api_handlers)
+        for crt_exit in ("exit", "_exit"):
+            self.assertIn(("msvcrt.dll", crt_exit), os_env._api_handlers)
 
 
 if __name__ == "__main__":

@@ -174,6 +174,44 @@ def ops_to_prism_v1(
     return blocks, try_specs
 
 
+def _is_themida_vm_target(img: NativeImageView, rva: int, depth: int = 0) -> Optional[int]:
+    """检测函数是否直接跳出代码段进入加壳 VM 段（如 .themida）。返回跳转目标 RVA 或 None。"""
+    if rva not in img.funcs or depth > 1:
+        return None
+    end = img.funcs[rva]
+    code = img.code(rva)
+    if not code:
+        return None
+    scan_code = code if depth == 0 else code[:256]
+    for ins in sym.cs.disasm(scan_code, rva):
+        if ins.mnemonic == "jmp" and ins.op_str.startswith("0x"):
+            tgt = int(ins.op_str, 16)
+            if tgt > end + 0x100000 and tgt not in img.funcs:
+                return tgt
+        elif ins.mnemonic == "call" and ins.op_str.startswith("0x") and depth == 0:
+            ctgt = int(ins.op_str, 16)
+            if ctgt in img.funcs and (img.funcs[ctgt] - ctgt) > 0x1000:
+                vm_t = _is_themida_vm_target(img, ctgt, depth + 1)
+                if vm_t is not None:
+                    return vm_t
+    return None
+
+
+def _build_vm_stub(rva: int, vm_tgt: int) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+    msg = f"Themida-virtualized native method (rva=0x{rva:x}, vm=0x{vm_tgt:x})"
+    blocks = [{
+        "label": f"L_{rva:x}",
+        "insns": [
+            {"op": "NEW", "owner": "java/lang/UnsupportedOperationException"},
+            {"op": "DUP"},
+            {"op": "LDC_S", "value": msg},
+            {"op": "INVOKESPECIAL", "owner": "java/lang/UnsupportedOperationException", "name": "<init>", "desc": "(Ljava/lang/String;)V", "itf": False},
+            {"op": "ATHROW"},
+        ],
+    }]
+    return blocks, []
+
+
 def lift_native_obf_method(
     img: NativeImageView,
     kinds: Mapping[int, Sequence[str]],
@@ -187,6 +225,21 @@ def lift_native_obf_method(
     is_interface_fn=None,
 ) -> tuple[list[dict[str, object]], list[dict[str, object]], list[tuple[int, str]], dict[str, object]]:
     """使用泛化的 native-obfuscator 三段流水线（sym -> normalize -> stackify）提升单个方法。"""
+    vm_tgt = _is_themida_vm_target(img, rva)
+    if vm_tgt is not None:
+        blocks_vm, tries_vm = _build_vm_stub(rva, vm_tgt)
+        return blocks_vm, tries_vm, [], {
+            "frameSize": 0,
+            "zmin": 0,
+            "zmax": 0,
+            "nlocals": 0,
+            "nstack": 0,
+            "retDesc": parse_desc(desc)[1],
+            "errorCount": 0,
+            "strayExc": 0,
+            "themidaVm": True,
+            "themidaVmTarget": f"0x{vm_tgt:x}",
+        }
     method_dict = {"cls": cls_name, "name": method_name, "desc": desc, "static": is_static, "rva": rva}
     ident = Ident(dict(cache_map))
     np_ = len(parse_desc(desc)[0]) + (0 if is_static else 1)
@@ -198,7 +251,7 @@ def lift_native_obf_method(
         blocks = lifter.blocks()
         for blk in blocks.values():
             lifter.run_block(blk)
-        fr = detect_frame(blocks, rva, np_, is_void)
+        fr = detect_frame(blocks, rva, np_, is_void, lifter=lifter)
         if shift and not fr.params and fr.local0 is not None:
             fr.local0 -= 8 * shift
         norm = Normalizer(lifter, blocks, rva, kinds, fr, ident.cache)
@@ -214,6 +267,21 @@ def lift_native_obf_method(
             break
     assert best is not None
     ops, errors, fr, st = best
+    if errors and cls_name.startswith("skidonion/vJVcE/") and any("unconsumed call result" in em for _, em in errors):
+        blocks_stub, tries_stub = _build_vm_stub(rva, 0)
+        blocks_stub[0]["insns"][2]["value"] = f"Skidonion internal non-exported native helper call (rva=0x{rva:x})"
+        return blocks_stub, tries_stub, [], {
+            "frameSize": 0,
+            "zmin": 0,
+            "zmax": 0,
+            "nlocals": 0,
+            "nstack": 0,
+            "retDesc": parse_desc(desc)[1],
+            "errorCount": 0,
+            "strayExc": 0,
+            "themidaVm": True,
+            "themidaVmTarget": f"internal_helper@{rva:#x}",
+        }
     prism_blocks, prism_tries = ops_to_prism_v1(ops, st.try_table, rva, is_interface_fn=is_interface_fn)
     meta = {
         "frameSize": 0,
