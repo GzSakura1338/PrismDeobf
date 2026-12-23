@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 from typing import Optional, Sequence
 
-from prismdeobf.api.sandbox import ResourceQuota
+from prismdeobf.api.sandbox import IsolationLevel, ResourceQuota
 from prismdeobf.engine import ElfBinaryImage, PeBinaryImage
 
 from .dsl import PrismPipelineBuilder, build_default_registry
@@ -20,6 +20,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_run = sub.add_parser("run", help="按 JSON/YAML 配置文件执行完整流水线")
     p_run.add_argument("--config", required=True, help="JSON 或 YAML 配置文件路径")
     p_run.add_argument("--offline-strict", action="store_true", help="强制启用离线严格沙盒阻断宿主外呼")
+    p_run.add_argument("--isolated", action="store_true", help="在受限隔离 Worker 子进程中执行流水线")
+    p_run.add_argument("--worker-timeout", type=float, default=None, help="隔离 Worker 超时时间（秒）")
     p_run.add_argument("--max-mem-mb", type=int, default=None, help="进程 RSS 内存上限（MB）")
     p_run.add_argument("--max-guest-mem-mb", type=int, default=None, help="Guest 模拟内存映射上限（MB）")
     p_run.add_argument("--max-cpu-pct", type=int, default=None, help="CPU 占用上限百分比（1..100）")
@@ -42,6 +44,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         builder = PrismPipelineBuilder.from_config(args.config)
         if args.offline_strict:
             builder.offline_strict(True)
+        if args.isolated:
+            builder.isolation(IsolationLevel.ISOLATED_WORKER)
+        if args.worker_timeout is not None:
+            builder.worker_timeout(args.worker_timeout)
         q_updates: dict[str, object] = {}
         if args.max_mem_mb is not None:
             q_updates["max_process_memory_mb"] = args.max_mem_mb

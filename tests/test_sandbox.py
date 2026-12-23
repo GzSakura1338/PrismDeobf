@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import ctypes
 import json
+import os
 from pathlib import Path
 import socket
+import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -134,6 +137,76 @@ class SandboxUnitTest(unittest.TestCase):
         res = runner.run_python_code('import json; print(json.dumps({"isolated": True, "val": 42}))')
         self.assertTrue(res.ok, msg=res.stderr)
         self.assertEqual(res.payload, {"isolated": True, "val": 42})
+
+    def test_host_egress_guard_strict_write_fs_and_proc_blocking(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            allowed = root / "allowed"
+            denied = root / "denied"
+            allowed.mkdir()
+            denied.mkdir()
+            blocked: list[str] = []
+
+            # 未配置白名单 + deny_all_writes_when_empty=True：阻断写盘、文件系统变更、gethostbyname 与未授权进程
+            with HostEgressGuard(
+                offline_strict=True,
+                deny_all_writes_when_empty=True,
+                on_block=lambda ev, _d: blocked.append(ev),
+            ):
+                with self.assertRaises(SandboxEgressBlockedError):
+                    (denied / "nope.txt").write_text("x", encoding="utf-8")
+                with self.assertRaises(SandboxEgressBlockedError):
+                    os.mkdir(denied / "sub")
+                with self.assertRaises(SandboxEgressBlockedError):
+                    os.remove(denied / "missing.txt")
+                with self.assertRaises(SandboxEgressBlockedError):
+                    socket.gethostbyname("example.com")
+                with self.assertRaises(SandboxEgressBlockedError):
+                    subprocess.Popen([sys.executable, "-c", "pass"])
+
+            # 配置白名单：允许白名单目录写盘，阻断白名单外目录写盘
+            with HostEgressGuard(
+                offline_strict=True,
+                allowed_write_dirs=(allowed,),
+                deny_all_writes_when_empty=True,
+                on_block=lambda ev, _d: blocked.append(ev),
+            ):
+                ok_file = allowed / "ok.txt"
+                ok_file.write_text("allowed", encoding="utf-8")
+                self.assertEqual(ok_file.read_text(encoding="utf-8"), "allowed")
+                with self.assertRaises(SandboxEgressBlockedError):
+                    (denied / "escape.txt").write_text("bad", encoding="utf-8")
+                with self.assertRaises(SandboxEgressBlockedError):
+                    os.mkdir(denied / "escape_dir")
+
+            self.assertIn("open", blocked)
+            self.assertIn("os.mkdir", blocked)
+            self.assertIn("socket.gethostbyname", blocked)
+            self.assertIn("subprocess.Popen", blocked)
+
+    def test_isolated_worker_blocks_child_process_and_enforces_timeout(self) -> None:
+        runner = IsolatedWorkerRunner(memory_limit_mb=512, timeout_seconds=10.0, max_active_processes=1)
+        if sys.platform == "win32":
+            spawn_res = runner.run_python_code(
+                "import json, subprocess, sys\n"
+                "try:\n"
+                "    p = subprocess.Popen([sys.executable, '-I', '-c', 'pass'])\n"
+                "    p.wait(timeout=5)\n"
+                "    print(json.dumps({'spawned': True}))\n"
+                "except Exception as exc:\n"
+                "    print(json.dumps({'spawned': False, 'err': type(exc).__name__}))\n"
+            )
+            self.assertTrue(spawn_res.ok, msg=spawn_res.stderr)
+            self.assertNotEqual(spawn_res.pid, os.getpid())
+            self.assertEqual(spawn_res.payload and spawn_res.payload.get("spawned"), False)
+            self.assertTrue(spawn_res.isolation_details.get("suspended_assign"))
+            self.assertTrue(spawn_res.isolation_details.get("ui_restricted"))
+
+        timeout_runner = IsolatedWorkerRunner(memory_limit_mb=512, timeout_seconds=0.8)
+        t_res = timeout_runner.run_python_code("while True: pass")
+        self.assertFalse(t_res.ok)
+        self.assertTrue(t_res.timed_out)
+        self.assertNotEqual(t_res.pid, os.getpid())
 
 
 if __name__ == "__main__":

@@ -3,11 +3,12 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+import tempfile
 from typing import Any, Mapping, Optional, Sequence
 import zipfile
 
 from prismdeobf.analysis import AnalysisCacheImpl, KnownBitsDomain
-from prismdeobf.api import FunctionUnit, GateReport, HostMode, PluginDescriptor
+from prismdeobf.api import FunctionUnit, GateReport, GateStatus, HostMode, PluginDescriptor
 from prismdeobf.api.spi import EmitArtifact
 from prismdeobf.api.sandbox import (
     FsPolicyMode,
@@ -37,7 +38,17 @@ from prismdeobf.runtime import JarMetadataIndex, JniHostAbi
 from prismdeobf.ir import IrTransactionManagerImpl, make_ir_pass_factories
 from prismdeobf.lifters import AdaptiveLifterRouter, ConcolicDeriveLifter, RegWebUnrollLifter, SsaSymLifter, StackFrameJValueLifter
 from prismdeobf.runtime.os import LinuxArm64OsEnv, LinuxX64OsEnv, Win32PeOsEnv, Win64PeOsEnv
-from prismdeobf.sandbox import HostEgressGuard, OfflineSandboxServiceImpl, ResourceLimiter, SandboxContainmentGate, make_persona
+from prismdeobf.sandbox import (
+    HostEgressGuard,
+    IsolatedWorkerRunner,
+    OfflineSandboxServiceImpl,
+    ResourceLimiter,
+    SandboxContainmentGate,
+    WorkerResult,
+    deserialize_run_summary,
+    make_persona,
+    serialize_pipeline_spec,
+)
 from prismdeobf.sekai import SekaiVmpPlugin
 from prismdeobf.tmd import TmdNativeObfPlugin
 
@@ -87,6 +98,24 @@ class RunSummary:
     artifacts: tuple[EmitArtifact, ...] = field(default_factory=tuple)
     gate_reports: tuple[GateReport, ...] = field(default_factory=tuple)
     session: Optional[NativeSessionImpl] = None
+    worker_result: Optional[WorkerResult] = None
+    function_summaries: tuple[dict[str, object], ...] = field(default_factory=tuple)
+
+
+def _collect_function_summaries(session: NativeSessionImpl) -> tuple[dict[str, object], ...]:
+    return tuple(
+        {
+            "name": fn.name,
+            "entryAddr": f"{fn.entry_addr:#x}",
+            "lifted": fn.ir_module is not None,
+            "strategy": fn.lifted_strategy,
+            "confidence": round(fn.confidence, 4),
+            "selfCheckPassed": fn.self_check_passed,
+            "selfCheckFailed": fn.self_check_failed,
+            "goldenTraces": len(fn.golden_traces),
+        }
+        for fn in session.functions()
+    )
 
 
 def load_config(path: Path | str) -> dict[str, Any]:
@@ -136,6 +165,8 @@ class PrismPipelineBuilder:
         self._resource_quota: Optional[ResourceQuota] = None
         self._yaml_net_routes: list[NetRouteRule] = []
         self._offline_strict_override: Optional[bool] = None
+        self._isolation_override: Optional[IsolationLevel] = None
+        self._worker_timeout_override: Optional[float] = None
         self._patch_jar_cfg: Optional[dict[str, Any]] = None
 
     def input_binary(self, path: Path | str) -> PrismPipelineBuilder:
@@ -194,6 +225,14 @@ class PrismPipelineBuilder:
 
     def offline_strict(self, enabled: bool = True) -> PrismPipelineBuilder:
         self._offline_strict_override = enabled
+        return self
+
+    def isolation(self, level: IsolationLevel | str) -> PrismPipelineBuilder:
+        self._isolation_override = level if isinstance(level, IsolationLevel) else IsolationLevel(str(level))
+        return self
+
+    def worker_timeout(self, seconds: float) -> PrismPipelineBuilder:
+        self._worker_timeout_override = float(seconds)
         return self
 
     def resource_limits(self, quota: ResourceQuota) -> PrismPipelineBuilder:
@@ -322,23 +361,100 @@ class PrismPipelineBuilder:
 
     def _effective_sandbox_policy(self) -> Optional[SandboxPolicy]:
         pol = self._sandbox_policy
-        if pol is None and self._offline_strict_override is not None:
+        if pol is None and (self._offline_strict_override is not None or self._isolation_override is not None or self._worker_timeout_override is not None):
             pol = SandboxPolicy(
-                offline_strict=self._offline_strict_override,
+                offline_strict=True if self._offline_strict_override is None else self._offline_strict_override,
+                isolation=self._isolation_override or IsolationLevel.IN_PROCESS,
                 platform=self._os_env_id,
+                worker_timeout_seconds=120.0 if self._worker_timeout_override is None else self._worker_timeout_override,
                 resources=self._resource_quota or ResourceQuota(),
             )
         elif pol is not None:
             updates: dict[str, object] = {}
             if self._offline_strict_override is not None:
                 updates["offline_strict"] = self._offline_strict_override
+            if self._isolation_override is not None:
+                updates["isolation"] = self._isolation_override
+            if self._worker_timeout_override is not None:
+                updates["worker_timeout_seconds"] = self._worker_timeout_override
             if self._resource_quota is not None:
                 updates["resources"] = self._resource_quota
             if updates:
                 pol = replace(pol, **updates)
         return pol
 
+    def _run_isolated_worker(self, policy: SandboxPolicy) -> RunSummary:
+        base_quota = self._resource_quota or policy.resources
+        if self._resource_quota is None and policy.worker_memory_limit_mb > 0:
+            eff_quota = replace(base_quota, max_process_memory_mb=policy.worker_memory_limit_mb)
+        else:
+            eff_quota = base_quota
+        src_root = Path(__file__).resolve().parents[2]
+        with tempfile.TemporaryDirectory(prefix="prism_ipc_") as ipc_dir:
+            ipc_root = Path(ipc_dir)
+            spec_path = ipc_root / "job_spec.json"
+            result_path = ipc_root / "job_result.json"
+            spec = serialize_pipeline_spec(self, policy, result_path)
+            spec_path.write_text(json.dumps(spec, ensure_ascii=False), encoding="utf-8")
+            runner = IsolatedWorkerRunner(
+                quota=eff_quota,
+                timeout_seconds=policy.worker_timeout_seconds,
+                max_active_processes=1 if not policy.allowed_subprocesses else 4,
+            )
+            worker_res = runner.run_module_job(spec_path, result_path, src_root=src_root)
+            if result_path.is_file():
+                data = json.loads(result_path.read_text(encoding="utf-8"))
+                summary = deserialize_run_summary(data, worker_res)
+                if self._patch_jar_cfg and self._patch_jar_cfg.get("out_jar") and summary.succeeded and self._out_dir is not None:
+                    src_jar = self._patch_jar_cfg.get("src_jar") or self._companion_jar
+                    bundle_path = Path(self._patch_jar_cfg.get("bundle") or (self._out_dir / "lift_bundle.jsonl"))
+                    if src_jar and bundle_path.is_file():
+                        pr = patch_native_obf_jar(
+                            src_jar,
+                            bundle_path,
+                            self._patch_jar_cfg["out_jar"],
+                            loader_class=str(self._patch_jar_cfg.get("loader_class", "")),
+                            hidden_class=str(self._patch_jar_cfg.get("hidden_class", "")),
+                            remove_entries=tuple(self._patch_jar_cfg.get("remove_entries", ())),
+                            allow_remaining_native=bool(self._patch_jar_cfg.get("allow_remaining_native", False)),
+                        )
+                        patched_art = EmitArtifact("emitter.native-obf-jar-patcher", Path(pr.out_jar).parent, (pr.out_jar,), pr.stdout.strip())
+                        summary = replace(
+                            summary,
+                            succeeded=summary.succeeded and pr.succeeded,
+                            artifacts=summary.artifacts + (patched_art,),
+                        )
+                return summary
+
+            reason = "隔离 Worker 执行超时并已终止" if worker_res.timed_out else f"隔离 Worker 异常退出 (rc={worker_res.returncode}): {worker_res.stderr.strip()}"
+            fail_gate = GateReport(
+                "verify.sandbox-containment",
+                GateStatus.FAIL,
+                reason,
+                (),
+                {
+                    "enabled": True,
+                    "isolation": IsolationLevel.ISOLATED_WORKER.value,
+                    "worker_pid": worker_res.pid,
+                    "timed_out": worker_res.timed_out,
+                    "returncode": worker_res.returncode,
+                },
+            )
+            return RunSummary(
+                succeeded=False,
+                pipeline_report=PipelineReport(False),
+                artifacts=(),
+                gate_reports=(fail_gate,),
+                session=None,
+                worker_result=worker_res,
+                function_summaries=(),
+            )
+
     def run(self) -> RunSummary:
+        policy = self._effective_sandbox_policy()
+        if policy is not None and policy.isolation == IsolationLevel.ISOLATED_WORKER:
+            return self._run_isolated_worker(policy)
+
         reg = self._registry if self._registry is not None else build_default_registry(self._plugin_dirs)
 
         arch_name = self._arch_name
@@ -391,7 +507,6 @@ class PrismPipelineBuilder:
         cpu = reg.cpu_backends["unicorn"].create()
         emu = cpu.create_emulator(arch)
 
-        policy = self._effective_sandbox_policy()
         sandbox = OfflineSandboxServiceImpl(policy) if policy is not None else None
         if sandbox is not None:
             for rule in reg.net_routes:
@@ -446,7 +561,7 @@ class PrismPipelineBuilder:
             runner = PipelineRunner(reg)
             pre_report = runner.run(session, PipelineConfig(unpack=tuple(self._unpack_passes), native_deobf=tuple(self._native_passes)))
             if not pre_report.succeeded:
-                return RunSummary(False, pre_report, session=session)
+                return RunSummary(False, pre_report, session=session, function_summaries=_collect_function_summaries(session))
 
             session.save_snapshot("pre_lift")
 
@@ -490,7 +605,14 @@ class PrismPipelineBuilder:
                         artifacts.append(EmitArtifact("emitter.native-obf-jar-patcher", Path(pr.out_jar).parent, (pr.out_jar,), pr.stdout.strip()))
 
             all_ok = combined_report.succeeded and all(g.status.value != "FAIL" for g in gate_reports)
-            return RunSummary(all_ok, combined_report, tuple(artifacts), tuple(gate_reports), session)
+            return RunSummary(
+                all_ok,
+                combined_report,
+                tuple(artifacts),
+                tuple(gate_reports),
+                session,
+                function_summaries=_collect_function_summaries(session),
+            )
 
         def _run_with_guard() -> RunSummary:
             if sandbox is not None and sandbox.policy.offline_strict:
@@ -501,6 +623,7 @@ class PrismPipelineBuilder:
                     offline_strict=True,
                     allowed_write_dirs=tuple(allowed_dirs),
                     allowed_subprocesses=sandbox.policy.allowed_subprocesses,
+                    deny_all_writes_when_empty=True,
                     on_block=lambda ev, det: sandbox.record_event("egress_blocked", "guard", ev, det),
                 ):
                     return _execute()
@@ -596,6 +719,8 @@ def _parse_sandbox_yaml(sb_cfg: Mapping[str, Any], base_dir: Path, os_env_id: st
         unmatched_http_status=int(net_cfg.get("unmatched_http_status", 404)),
         time_warp_sleep=bool(clock_cfg.get("time_warp_sleep", True)),
         max_single_warp_ms=int(clock_cfg.get("max_single_warp_ms", 3_600_000)),
+        worker_memory_limit_mb=int(sb_cfg.get("worker_memory_limit_mb", 1536)),
+        worker_timeout_seconds=float(sb_cfg.get("worker_timeout_seconds", 120.0)),
         allowed_host_write_dirs=allowed_dirs,
         allowed_subprocesses=tuple(str(s) for s in sb_cfg.get("allowed_subprocesses", ())),
         ro_mounts=tuple(ro_mounts),

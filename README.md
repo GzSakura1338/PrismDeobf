@@ -7,7 +7,7 @@
 ![Python](https://img.shields.io/badge/Python-3.11+-3776AB)
 ![Arch](https://img.shields.io/badge/Arch-x86%20%7C%20x64%20%7C%20ARM64-2D9CDB)
 ![Sandbox](https://img.shields.io/badge/Sandbox-Offline%20Strict-CC0000)
-![Tests](https://img.shields.io/badge/Tests-85%20passing-3DA639)
+![Tests](https://img.shields.io/badge/Tests-88%20passing-3DA639)
 
 <br>
 

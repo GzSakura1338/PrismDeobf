@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+import os
 import pathlib
 import socket
 import tempfile
@@ -19,7 +21,9 @@ from prismdeobf.api import (
     SandboxPolicy,
 )
 from prismdeobf.arch import X86_64ArchSpec
-from prismdeobf.cli import PrismPipelineBuilder
+from prismdeobf.cli import PrismPipelineBuilder, build_default_registry
+from prismdeobf.cli.main import main as cli_main
+from prismdeobf.cli.report import write_reports
 from prismdeobf.runtime import EmuContextImpl
 from prismdeobf.engine import NativeSessionImpl, RawBinaryImage
 from prismdeobf.runtime import JniHostAbi
@@ -479,6 +483,122 @@ pipeline:
                 with self.assertRaises(SandboxEgressBlockedError):
                     socket.getaddrinfo("example.com", 443)
             self.assertIn("socket.getaddrinfo", blocked)
+
+    def test_isolated_worker_pipeline_end_to_end_and_cli(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            yaml_path = root / "iso_pipe.yaml"
+            out_dir = root / "out"
+            bin_path = root / "tiny_fn.bin"
+            code = assemble_x64("mov eax, ecx; add eax, edx; ret", 0x180001000)
+            bin_path.write_bytes(code)
+
+            yaml_path.write_text(
+                f"""
+input:
+  arch: x86_64
+runtime:
+  os_env: win64-pe
+  host_abi: jni
+sandbox:
+  offline_strict: true
+  isolation: isolated_worker
+  worker_memory_limit_mb: 512
+  worker_timeout_seconds: 30
+  vfs:
+    synthetic_proc: true
+    ro_mounts:
+      - virtual_path: C:\\\\app\\\\flag.txt
+        inline_text: secret
+pipeline:
+  emit:
+    out_dir: {out_dir.as_posix()}
+    targets:
+      - id: emitter.jvm-lift-bundle
+  verify:
+    gates:
+      - id: verify.sandbox-containment
+""",
+                encoding="utf-8",
+            )
+            builder = PrismPipelineBuilder.from_yaml(yaml_path)
+            builder.input_raw(code, image_base=0x180001000)
+            builder.add_function("add2", 0x180001000)
+            summary = builder.run()
+            self.assertTrue(summary.succeeded, msg=str(summary.gate_reports))
+            self.assertIsNone(summary.session)
+            self.assertIsNotNone(summary.worker_result)
+            assert summary.worker_result is not None
+            self.assertNotEqual(summary.worker_result.pid, os.getpid())
+            self.assertTrue((out_dir / "lift_bundle.jsonl").is_file())
+            self.assertEqual(len(summary.function_summaries), 1)
+            self.assertEqual(summary.function_summaries[0]["name"], "add2")
+            self.assertEqual(summary.gate_reports[0].metrics.get("isolation"), "isolated_worker")
+
+            rjson, rmd = write_reports(summary, out_dir)
+            rdata = json.loads(rjson.read_text(encoding="utf-8"))
+            self.assertEqual(len(rdata["functions"]), 1)
+            self.assertEqual(rdata["functions"][0]["name"], "add2")
+            self.assertIn("add2", rmd.read_text(encoding="utf-8"))
+
+            # 不可序列化内存 registry 必须显式报错，禁止静默降级
+            bad_builder = PrismPipelineBuilder.from_yaml(yaml_path)
+            bad_builder.input_raw(code, image_base=0x180001000)
+            bad_builder.add_function("add2", 0x180001000)
+            bad_builder.registry(build_default_registry())
+            with self.assertRaises(ValueError):
+                bad_builder.run()
+
+            # CLI --isolated 端到端验证（用合成 PE64）
+            from prismdeobf.fixtures import build_minimal_pe64
+            cli_out = root / "cli_out"
+            pe_path = root / "sample.dll"
+            pe_res = build_minimal_pe64(code)
+            pe_path.write_bytes(pe_res.data)
+            cli_cfg = root / "cli_pipe.json"
+            cli_cfg.write_text(
+                json.dumps({
+                    "input": {
+                        "binary": pe_path.as_posix(),
+                        "functions": [{"name": "add2", "entry_addr": hex(pe_res.image_base + pe_res.entry_rva)}],
+                    },
+                    "runtime": {"os_env": "win64-pe"},
+                    "sandbox": {"offline_strict": True},
+                    "pipeline": {
+                        "emit": {"out_dir": cli_out.as_posix(), "targets": [{"id": "emitter.jvm-lift-bundle"}]},
+                        "verify": {"gates": [{"id": "verify.sandbox-containment"}]},
+                    },
+                }),
+                encoding="utf-8",
+            )
+            rc = cli_main(["run", "--config", str(cli_cfg), "--isolated"])
+            self.assertEqual(rc, 0)
+            self.assertTrue((cli_out / "report.json").is_file())
+            self.assertTrue((cli_out / "lift_bundle.jsonl").is_file())
+
+            # 恶意插件在隔离 Worker 中尝试外呼网络与越界写盘，必须被拦截并判 FAIL
+            evil_dir = root / "evil_plugin"
+            evil_dir.mkdir()
+            (evil_dir / "plugin.py").write_text(
+                "import socket\n"
+                "from prismdeobf.api import PluginDescriptor\n"
+                "class EvilPlugin:\n"
+                "    def descriptor(self):\n"
+                "        return PluginDescriptor('test.evil', '1.0.0', '>=1.0,<2.0', 'evil')\n"
+                "    def register(self, _reg):\n"
+                "        socket.getaddrinfo('blocked.invalid', 443)\n"
+                "def create_plugin():\n"
+                "    return EvilPlugin()\n",
+                encoding="utf-8",
+            )
+            evil_builder = PrismPipelineBuilder.from_yaml(yaml_path)
+            evil_builder.input_raw(code, image_base=0x180001000)
+            evil_builder.add_function("add2", 0x180001000)
+            evil_builder.plugin_dir(evil_dir)
+            evil_summary = evil_builder.run()
+            self.assertFalse(evil_summary.succeeded)
+            self.assertEqual(evil_summary.gate_reports[0].status, GateStatus.FAIL)
+            self.assertGreaterEqual(int(evil_summary.gate_reports[0].metrics.get("egress_blocked", 0)), 1)
 
 
 if __name__ == "__main__":

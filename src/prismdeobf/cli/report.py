@@ -11,7 +11,23 @@ def write_reports(summary: RunSummary, out_dir: Path) -> tuple[Path, Path]:
     json_path = out_dir / "report.json"
     md_path = out_dir / "report.md"
 
-    fns = list(summary.session.functions()) if summary.session is not None else []
+    if summary.session is not None:
+        fn_rows = [
+            {
+                "name": fn.name,
+                "entryAddr": f"{fn.entry_addr:#x}",
+                "lifted": fn.ir_module is not None,
+                "strategy": fn.lifted_strategy,
+                "confidence": round(fn.confidence, 4),
+                "selfCheckPassed": fn.self_check_passed,
+                "selfCheckFailed": fn.self_check_failed,
+                "goldenTraces": len(fn.golden_traces),
+            }
+            for fn in summary.session.functions()
+        ]
+    else:
+        fn_rows = [dict(row) for row in summary.function_summaries]
+
     payload = {
         "succeeded": summary.succeeded,
         "phases": [
@@ -23,19 +39,7 @@ def write_reports(summary: RunSummary, out_dir: Path) -> tuple[Path, Path]:
             }
             for pr in summary.pipeline_report.phase_reports
         ],
-        "functions": [
-            {
-                "name": fn.name,
-                "entryAddr": f"{fn.entry_addr:#x}",
-                "lifted": fn.ir_module is not None,
-                "strategy": fn.lifted_strategy,
-                "confidence": round(fn.confidence, 4),
-                "selfCheckPassed": fn.self_check_passed,
-                "selfCheckFailed": fn.self_check_failed,
-                "goldenTraces": len(fn.golden_traces),
-            }
-            for fn in fns
-        ],
+        "functions": fn_rows,
         "gates": [
             {
                 "gateId": g.gate_id,
@@ -60,15 +64,15 @@ def write_reports(summary: RunSummary, out_dir: Path) -> tuple[Path, Path]:
         "# PrismDeobf Native 反混淆与提升报告",
         "",
         f"- **总体状态**：{'通过' if summary.succeeded else '失败'}",
-        f"- **处理函数数**：{len(fns)}",
+        f"- **处理函数数**：{len(fn_rows)}",
         "",
         "## 函数提升明细",
         "| 函数 | 地址 | 策略 | 置信度 | 自检(通过/失败) | 黄金 Trace |",
         "| :--- | :--- | :--- | :--- | :--- | :--- |",
     ]
-    for fn in fns:
+    for fn in fn_rows:
         lines.append(
-            f"| `{fn.name}` | `{fn.entry_addr:#x}` | `{fn.lifted_strategy or '-'}` | {fn.confidence:.2f} | {fn.self_check_passed}/{fn.self_check_failed} | {len(fn.golden_traces)} |"
+            f"| `{fn['name']}` | `{fn['entryAddr']}` | `{fn['strategy'] or '-'}` | {float(fn['confidence']):.2f} | {fn['selfCheckPassed']}/{fn['selfCheckFailed']} | {fn['goldenTraces']} |"
         )
     lines.extend(["", "## 验证门禁", "| 门禁 | 状态 | 摘要 |", "| :--- | :--- | :--- |"])
     for g in summary.gate_reports:
