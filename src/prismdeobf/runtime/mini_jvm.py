@@ -3,457 +3,103 @@ from __future__ import annotations
 import collections
 import io
 import math
+from pathlib import Path
 import re
 import struct
-from pathlib import Path
-from typing import Callable, Optional, Sequence
+from typing import Optional, Sequence
 import zipfile
+import zlib
 
+from .classfile import (
+    Cls,
+    D,
+    DEFAULT_PRIMITIVES,
+    F,
+    JArr,
+    JObj,
+    JavaThrow,
+    L,
+    MethodHandler,
+    ParsedClass,
+    Unsupported,
+    UnsupportedOpcodeError,
+    _SIGNED_BYTE_LUT,
+    _as_py_str,
+    _des_block,
+    _des_cbc_decrypt,
+    _des_cbc_encrypt,
+    _des_permute,
+    _des_subkeys,
+    _norm_map_key,
+    _parse_runtime_visible_annotations,
+    _read_element_value,
+    arg_types,
+    compile_bytecode,
+    d2i,
+    d2l,
+    decode,
+    decode_bytecode,
+    f32,
+    fdiv,
+    i32,
+    i64,
+    idiv,
+    irem,
+    mutf8_decode,
+    parse_annotations,
+    parse_class,
+)
 
-class UnsupportedOpcodeError(Exception):
-    pass
+__all__ = [
+    "Cls",
+    "D",
+    "DEFAULT_PRIMITIVES",
+    "F",
+    "JArr",
+    "JObj",
+    "JavaThrow",
+    "L",
+    "MethodHandler",
+    "MiniJvm",
+    "ParsedClass",
+    "Unsupported",
+    "UnsupportedOpcodeError",
+    "VM",
+    "_SIGNED_BYTE_LUT",
+    "_as_py_str",
+    "_des_block",
+    "_des_cbc_decrypt",
+    "_des_cbc_encrypt",
+    "_des_permute",
+    "_des_subkeys",
+    "_norm_map_key",
+    "_parse_runtime_visible_annotations",
+    "_read_element_value",
+    "arg_types",
+    "compile_bytecode",
+    "d2i",
+    "d2l",
+    "decode",
+    "decode_bytecode",
+    "f32",
+    "fdiv",
+    "i32",
+    "i64",
+    "idiv",
+    "irem",
+    "mutf8_decode",
+    "parse_annotations",
+    "parse_class",
+]
 
-
-Unsupported = UnsupportedOpcodeError
-
-
-class JavaThrow(Exception):
-    def __init__(self, cls: str, obj: Optional[JObj] = None, message: str = "") -> None:
-        super().__init__(f"{cls}: {message}" if message else cls)
-        self.cls = cls
-        self.obj = obj
-        self.message = message
-
-
-class L(int):
-    pass
-
-
-class D(float):
-    pass
-
-
-class F(float):
-    pass
-
-
-def i32(x: int) -> int:
-    x &= 0xFFFFFFFF
-    return x - (1 << 32) if x & 0x80000000 else x
-
-
-def i64(x: int) -> L:
-    x &= (1 << 64) - 1
-    return L(x - (1 << 64) if x >> 63 else x)
-
-
-def f32(x: float) -> F:
-    try:
-        return F(struct.unpack("<f", struct.pack("<f", x))[0])
-    except OverflowError:
-        return F(math.copysign(math.inf, x))
-
-
-def d2i(x: float) -> int:
-    if x != x:
-        return 0
-    if x >= 2147483647:
-        return 2147483647
-    if x <= -2147483648:
-        return -2147483648
-    return int(x)
-
-
-def d2l(x: float) -> L:
-    if x != x:
-        return L(0)
-    if x >= 9.223372036854775807e18:
-        return L(9223372036854775807)
-    if x <= -9.223372036854775808e18:
-        return L(-9223372036854775808)
-    return L(int(x))
-
-
-def idiv(a: int, b: int) -> int:
-    if b == 0:
-        raise JavaThrow("java/lang/ArithmeticException", message="/ by zero")
-    q = abs(a) // abs(b)
-    return -q if (a < 0) != (b < 0) else q
-
-
-def irem(a: int, b: int) -> int:
-    if b == 0:
-        raise JavaThrow("java/lang/ArithmeticException", message="/ by zero")
-    return a - idiv(a, b) * b
-
-
-def fdiv(a: float, b: float) -> float:
-    try:
-        return a / b
-    except ZeroDivisionError:
-        if a == 0 or a != a:
-            return math.nan
-        return math.copysign(math.inf, a) * math.copysign(1.0, b)
-
-
-class JObj:
-    def __init__(self, cls: str) -> None:
-        self.cls = cls
-        self.fields: dict[str, object] = {}
-        self.items: list[object] = []
-
-
-class JArr:
-    def __init__(self, et: str, n: int) -> None:
-        self.et = et
-        d: object = {
-            "I": 0,
-            "J": L(0),
-            "F": F(0.0),
-            "D": D(0.0),
-            "Z": 0,
-            "B": 0,
-            "S": 0,
-            "C": 0,
-        }.get(et)
-        self.data: list[object] = [d] * n
-
-
-class ParsedClass:
-    def __init__(self) -> None:
-        self.cp: list[object] = []
-        self.access: int = 0
-        self.name: str = ""
-        self.super: Optional[str] = None
-        self.ifaces: list[str] = []
-        self.fields: list[dict[str, object]] = []
-        self.methods: dict[tuple[str, str], dict[str, object]] = {}
-        self.bsm: list[tuple[int, tuple[int, ...]]] = []
-        self.annotations: dict[str, dict[str, object]] = {}
-        self.indy_cache: dict[int, tuple[str, str, str, str]] = {}
-
-
-Cls = ParsedClass
-
-DEFAULT_PRIMITIVES: dict[str, object] = {
-    "I": 0,
-    "Z": 0,
-    "B": 0,
-    "S": 0,
-    "C": 0,
-    "J": L(0),
-    "F": F(0.0),
-    "D": D(0.0),
-}
-
-MethodHandler = Callable[["MiniJvm", Optional[object], list[object]], object]
-
-
-def mutf8_decode(b: bytes) -> str:
-    out: list[str] = []
-    i = 0
-    n = len(b)
-    while i < n:
-        c = b[i]
-        if c < 0x80:
-            out.append(chr(c))
-            i += 1
-        elif (c & 0xE0) == 0xC0 and i + 1 < n:
-            out.append(chr(((c & 0x1F) << 6) | (b[i + 1] & 0x3F)))
-            i += 2
-        elif (c & 0xF0) == 0xE0 and i + 2 < n:
-            out.append(chr(((c & 0x0F) << 12) | ((b[i + 1] & 0x3F) << 6) | (b[i + 2] & 0x3F)))
-            i += 3
-        else:
-            out.append(chr(c))
-            i += 1
-    return "".join(out)
-
-
-def _read_element_value(data: bytes, p: int, cp: list[object]) -> tuple[object, int]:
-    tag = chr(data[p])
-    p += 1
-    if tag == "s":
-        idx = struct.unpack_from(">H", data, p)[0]
-        entry = cp[idx]
-        return (entry[1] if isinstance(entry, tuple) else entry), p + 2
-    if tag in ("B", "C", "D", "F", "I", "J", "S", "Z"):
-        idx = struct.unpack_from(">H", data, p)[0]
-        entry = cp[idx]
-        val = entry[1] if isinstance(entry, tuple) else entry
-        if tag == "Z":
-            return bool(val), p + 2
-        return val, p + 2
-    if tag == "c":
-        idx = struct.unpack_from(">H", data, p)[0]
-        entry = cp[idx]
-        desc = entry[1] if isinstance(entry, tuple) else str(entry)
-        return desc, p + 2
-    if tag == "e":
-        type_idx, const_idx = struct.unpack_from(">HH", data, p)
-        te = cp[type_idx]
-        ce = cp[const_idx]
-        t_str = te[1] if isinstance(te, tuple) else str(te)
-        c_str = ce[1] if isinstance(ce, tuple) else str(ce)
-        return (t_str, c_str), p + 4
-    if tag == "[":
-        n = struct.unpack_from(">H", data, p)[0]
-        p += 2
-        arr: list[object] = []
-        for _ in range(n):
-            v, p = _read_element_value(data, p, cp)
-            arr.append(v)
-        return arr, p
-    if tag == "@":
-        type_idx, np_ = struct.unpack_from(">HH", data, p)
-        p += 4
-        te = cp[type_idx]
-        t_str = te[1] if isinstance(te, tuple) else str(te)
-        sub: dict[str, object] = {}
-        for _ in range(np_):
-            ni = struct.unpack_from(">H", data, p)[0]
-            p += 2
-            v, p = _read_element_value(data, p, cp)
-            ne = cp[ni]
-            sub[ne[1] if isinstance(ne, tuple) else str(ne)] = v
-        return {"type": t_str, "values": sub}, p
-    raise ValueError(f"不支持的注解元素标签: {tag!r}")
-
-
-def _parse_runtime_visible_annotations(data: bytes, p: int, cp: list[object]) -> dict[str, dict[str, object]]:
-    out: dict[str, dict[str, object]] = {}
-    q = p
-    na = struct.unpack_from(">H", data, q)[0]
-    q += 2
-    for _ in range(na):
-        ti, np_ = struct.unpack_from(">HH", data, q)
-        q += 4
-        vals: dict[str, object] = {}
-        for _ in range(np_):
-            ni = struct.unpack_from(">H", data, q)[0]
-            q += 2
-            v, q = _read_element_value(data, q, cp)
-            ne = cp[ni]
-            vals[ne[1] if isinstance(ne, tuple) else str(ne)] = v
-        te = cp[ti]
-        desc = te[1] if isinstance(te, tuple) else str(te)
-        if desc.startswith("L") and desc.endswith(";"):
-            out[desc[1:-1]] = vals
-        else:
-            out[desc] = vals
-    return out
-
-
-def parse_class(data: bytes) -> ParsedClass:
-    (cpn,) = struct.unpack_from(">H", data, 8)
-    p = 10
-    cp: list[object] = [None] * cpn
-    i = 1
-    while i < cpn:
-        t = data[p]
-        p += 1
-        if t == 1:
-            (ln,) = struct.unpack_from(">H", data, p)
-            p += 2
-            cp[i] = (1, mutf8_decode(data[p:p + ln]))
-            p += ln
-        elif t == 3:
-            cp[i] = (3, struct.unpack_from(">i", data, p)[0])
-            p += 4
-        elif t == 4:
-            cp[i] = (4, F(struct.unpack_from(">f", data, p)[0]))
-            p += 4
-        elif t == 5:
-            cp[i] = (5, L(struct.unpack_from(">q", data, p)[0]))
-            p += 8
-            i += 1
-        elif t == 6:
-            cp[i] = (6, D(struct.unpack_from(">d", data, p)[0]))
-            p += 8
-            i += 1
-        elif t in (7, 8, 16, 19, 20):
-            cp[i] = (t, struct.unpack_from(">H", data, p)[0])
-            p += 2
-        elif t in (9, 10, 11, 12, 17, 18):
-            a, b = struct.unpack_from(">HH", data, p)
-            cp[i] = (t, a, b)
-            p += 4
-        elif t == 15:
-            cp[i] = (15, data[p], struct.unpack_from(">H", data, p + 1)[0])
-            p += 3
-        else:
-            raise ValueError(f"未知常量池标签: {t}")
-        i += 1
-
-    c = ParsedClass()
-    c.cp = cp
-    acc, this, sup, ic = struct.unpack_from(">HHHH", data, p)
-    p += 8
-    c.access = acc
-    c.name = str(cp[cp[this][1]][1])  # type: ignore[index]
-    c.super = str(cp[cp[sup][1]][1]) if sup else None  # type: ignore[index]
-    c.ifaces = [str(cp[cp[struct.unpack_from(">H", data, p + 2 * k)[0]][1]][1]) for k in range(ic)]  # type: ignore[index]
-    p += 2 * ic
-
-    for kind in ("f", "m"):
-        (n,) = struct.unpack_from(">H", data, p)
-        p += 2
-        for _ in range(n):
-            a, ni, di, ac = struct.unpack_from(">HHHH", data, p)
-            p += 8
-            m: dict[str, object] = {
-                "acc": a,
-                "name": str(cp[ni][1]),  # type: ignore[index]
-                "desc": str(cp[di][1]),  # type: ignore[index]
-                "code": None,
-                "exc": [],
-                "cv": None,
-                "maxl": 0,
-            }
-            for _ in range(ac):
-                an, al = struct.unpack_from(">HI", data, p)
-                p += 6
-                aname = str(cp[an][1])  # type: ignore[index]
-                if aname == "Code" and kind == "m":
-                    _ms, ml, cl = struct.unpack_from(">HHI", data, p)
-                    m["code"] = data[p + 8:p + 8 + cl]
-                    m["maxl"] = ml
-                    q = p + 8 + cl
-                    (el,) = struct.unpack_from(">H", data, q)
-                    q += 2
-                    exc_list: list[tuple[int, int, int, int]] = m["exc"]  # type: ignore[assignment]
-                    for _ in range(el):
-                        exc_list.append(struct.unpack_from(">HHHH", data, q))
-                        q += 8
-                elif aname == "ConstantValue" and kind == "f":
-                    m["cv"] = struct.unpack_from(">H", data, p)[0]
-                p += al
-            if kind == "f":
-                c.fields.append(m)
-            else:
-                c.methods[(str(m["name"]), str(m["desc"]))] = m
-
-    (ac,) = struct.unpack_from(">H", data, p)
-    p += 2
-    for _ in range(ac):
-        an, al = struct.unpack_from(">HI", data, p)
-        p += 6
-        aname = str(cp[an][1])  # type: ignore[index]
-        if aname == "BootstrapMethods":
-            (nb,) = struct.unpack_from(">H", data, p)
-            q = p + 2
-            for _ in range(nb):
-                mref, na = struct.unpack_from(">HH", data, q)
-                q += 4
-                c.bsm.append((mref, struct.unpack_from(f">{na}H", data, q)))
-                q += 2 * na
-        elif aname == "RuntimeVisibleAnnotations":
-            c.annotations.update(_parse_runtime_visible_annotations(data, p, cp))
-        p += al
-    return c
-
-
-def parse_annotations(data: bytes) -> dict[str, dict[str, object]]:
-    return parse_class(data).annotations
-
-
-def decode_bytecode(code: bytes) -> dict[int, tuple[int, tuple[object, ...], int]]:
-    out: dict[int, tuple[int, tuple[object, ...], int]] = {}
-    p = 0
-    n = len(code)
-    while p < n:
-        op = code[p]
-        s = p
-        arg: tuple[object, ...]
-        if op == 0x10:
-            arg = (struct.unpack_from(">b", code, p + 1)[0],)
-            p += 2
-        elif op == 0x11:
-            arg = (struct.unpack_from(">h", code, p + 1)[0],)
-            p += 3
-        elif op == 0x12:
-            arg = (code[p + 1],)
-            p += 2
-        elif op in (0x13, 0x14):
-            arg = (struct.unpack_from(">H", code, p + 1)[0],)
-            p += 3
-        elif 0x15 <= op <= 0x19 or 0x36 <= op <= 0x3A or op in (0xA9, 0xBC):
-            arg = (code[p + 1],)
-            p += 2
-        elif op == 0x84:
-            arg = (code[p + 1], struct.unpack_from(">b", code, p + 2)[0])
-            p += 3
-        elif 0x99 <= op <= 0xA8 or op in (0xC6, 0xC7):
-            arg = (s + struct.unpack_from(">h", code, p + 1)[0],)
-            p += 3
-        elif op in (0xC8, 0xC9):
-            arg = (s + struct.unpack_from(">i", code, p + 1)[0],)
-            p += 5
-        elif op in (0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0xB7, 0xB8, 0xBB, 0xBD, 0xC0, 0xC1):
-            arg = (struct.unpack_from(">H", code, p + 1)[0],)
-            p += 3
-        elif op in (0xB9, 0xBA):
-            arg = (struct.unpack_from(">H", code, p + 1)[0],)
-            p += 5
-        elif op == 0xC5:
-            arg = (struct.unpack_from(">H", code, p + 1)[0], code[p + 3])
-            p += 4
-        elif op == 0xAA:
-            q = (p + 4) & ~3
-            dflt, lo, hi = struct.unpack_from(">iii", code, q)
-            offs = struct.unpack_from(f">{hi - lo + 1}i", code, q + 12)
-            arg = (s + dflt, lo, [s + o for o in offs])
-            p = q + 12 + 4 * (hi - lo + 1)
-        elif op == 0xAB:
-            q = (p + 4) & ~3
-            dflt, np_ = struct.unpack_from(">ii", code, q)
-            pairs: dict[int, int] = {}
-            for k in range(np_):
-                kk, oo = struct.unpack_from(">ii", code, q + 8 + 8 * k)
-                pairs[kk] = s + oo
-            arg = (s + dflt, pairs)
-            p = q + 8 + 8 * np_
-        elif op == 0xC4:
-            op2 = code[p + 1]
-            if op2 == 0x84:
-                arg = (struct.unpack_from(">H", code, p + 2)[0], struct.unpack_from(">h", code, p + 4)[0])
-                p += 6
-                op = 0x84
-            else:
-                arg = (struct.unpack_from(">H", code, p + 2)[0],)
-                p += 4
-                op = op2
-        else:
-            arg = ()
-            p += 1
-        out[s] = (op, arg, p)
-    return out
-
-
-decode = decode_bytecode
-
-
-def arg_types(desc: str) -> tuple[list[str], str]:
-    i = 1
-    res: list[str] = []
-    while desc[i] != ")":
-        c = desc[i]
-        if c in "BCDFIJSZ":
-            res.append(c)
-            i += 1
-        elif c == "L":
-            j = desc.index(";", i)
-            res.append("L")
-            i = j + 1
-        else:
-            j = i
-            while desc[j] == "[":
-                j += 1
-            if desc[j] == "L":
-                j = desc.index(";", j)
-            res.append("L")
-            i = j + 1
-    return res, desc[desc.index(")") + 1:]
+_MISSING = object()
+_MASK32 = 0xFFFFFFFF
+_SIGN32 = 0x80000000
+_OFF32 = 0x100000000
+_MASK64 = 0xFFFFFFFFFFFFFFFF
+_SIGN64 = 0x8000000000000000
+_OFF64 = 0x10000000000000000
+_NEWARR_TYPES = {4: "Z", 5: "C", 6: "F", 7: "D", 8: "B", 9: "S", 10: "I", 11: "J"}
 
 
 class MiniJvm:
@@ -486,11 +132,39 @@ class MiniJvm:
         self.init_state: dict[str, str] = {}
         self.errors: dict[str, str] = {}
         self.decoded: dict[tuple[str, str, str], dict[int, tuple[int, tuple[object, ...], int]]] = {}
+        self._compiled: dict[
+            tuple[str, str, str],
+            tuple[tuple[tuple[int, object, int, int], ...], tuple[tuple[int, int, int, int], ...]],
+        ] = {}
+        self._member_cache: dict[tuple[str, int], tuple[str, str, str, int, str]] = {}
+        self._ldc_cache: dict[tuple[str, int], object] = {}
+        self._cp_cls_cache: dict[tuple[str, int], str] = {}
+        self._indy_desc_cache: dict[tuple[str, int], tuple[list[str], str]] = {}
         self.max_steps = max_steps
         self.steps = 0
         self.intern: dict[str, str] = {}
         self._static_handlers: dict[tuple[str, str, str], MethodHandler] = {}
         self._virtual_handlers: dict[tuple[str, str, str], MethodHandler] = {}
+        self.sys_props: dict[str, str] = {
+            "os.name": "Windows 10",
+            "os.arch": "amd64",
+            "user.home": "/vfs/home",
+            "java.io.tmpdir": "/vfs/tmp",
+        }
+        self.env_vars: dict[str, str] = {}
+        self.vfs_files: dict[str, bytearray] = {}
+        self.loaded_libs: list[tuple[str, bytes]] = []
+        self._vfs_tmp_seq: int = 0
+        self._call_stack_classes: list[str] = []
+
+    def read_resource(self, path: str) -> Optional[bytes]:
+        if self._zf is None:
+            return None
+        norm = path.lstrip("/")
+        try:
+            return self._zf.read(norm)
+        except KeyError:
+            return None
 
     @classmethod
     def from_jar_path(cls, jar_path: Path | str, *, max_steps: int = 50_000_000) -> MiniJvm:
@@ -630,7 +304,25 @@ class MiniJvm:
         self.init_state[norm] = "done"
 
     def get_static(self, cname: str, fname: str) -> object:
-        k: Optional[str] = cname.replace(".", "/")
+        norm = cname.replace(".", "/")
+        if norm == "java/nio/ByteOrder":
+            if fname == "LITTLE_ENDIAN":
+                o = JObj("java/nio/ByteOrder")
+                o.fields["order"] = "<"
+                return o
+            if fname == "BIG_ENDIAN":
+                o = JObj("java/nio/ByteOrder")
+                o.fields["order"] = ">"
+                return o
+        if norm == "java/nio/charset/StandardCharsets":
+            cmap = {"UTF_8": "utf-8", "ISO_8859_1": "latin-1", "US_ASCII": "ascii", "UTF_16LE": "utf-16-le", "UTF_16BE": "utf-16-be"}
+            if fname in cmap:
+                o = JObj("java/nio/charset/Charset")
+                o.fields["name"] = cmap[fname]
+                return o
+        if norm == "java/util/Locale" and fname == "ROOT":
+            return JObj("java/util/Locale")
+        k: Optional[str] = norm
         while k:
             self.ensure_init(k)
             if (k, fname) in self.statics:
@@ -659,22 +351,42 @@ class MiniJvm:
         nt = c.cp[e[2]]  # type: ignore[index]
         return owner, str(c.cp[nt[1]][1]), str(c.cp[nt[2]][1])  # type: ignore[index]
 
+    def _member_info(self, c: ParsedClass, idx: int) -> tuple[str, str, str, int, str]:
+        key = (c.name, idx)
+        info = self._member_cache.get(key)
+        if info is None:
+            ow, nm, ds = self.memberref(c, idx)
+            if ds.startswith("("):
+                ats, ret = arg_types(ds)
+                n_args = len(ats)
+            else:
+                n_args = 0
+                ret = ds
+            info = (ow, nm, ds, n_args, ret)
+            self._member_cache[key] = info
+        return info
+
     def ldc(self, c: ParsedClass, idx: int) -> object:
+        key = (c.name, idx)
+        cached = self._ldc_cache.get(key, _MISSING)
+        if cached is not _MISSING:
+            return cached
         e = c.cp[idx]  # type: ignore[index]
         tag = e[0]
+        res: object
         if tag in (3, 4, 5, 6):
-            return e[1]
-        if tag == 8:
-            return c.cp[e[1]][1]  # type: ignore[index]
-        if tag == 7:
+            res = e[1]
+        elif tag == 8:
+            res = c.cp[e[1]][1]  # type: ignore[index]
+        elif tag == 7:
             o = JObj("java/lang/Class")
             o.fields["name"] = str(c.cp[e[1]][1])  # type: ignore[index]
-            return o
-        if tag == 16:
+            res = o
+        elif tag == 16:
             o = JObj("java/lang/invoke/MethodType")
             o.fields["desc"] = str(c.cp[e[1]][1])  # type: ignore[index]
-            return o
-        if tag == 15:
+            res = o
+        elif tag == 15:
             ref_kind = int(e[1])
             ref_owner, ref_name, ref_desc = self.memberref(c, int(e[2]))
             mh = JObj("java/lang/invoke/MethodHandle")
@@ -685,8 +397,11 @@ class MiniJvm:
                 mh_name=ref_name,
                 mh_desc=ref_desc,
             )
-            return mh
-        raise UnsupportedOpcodeError(f"ldc tag {tag}")
+            res = mh
+        else:
+            raise UnsupportedOpcodeError(f"ldc tag {tag}")
+        self._ldc_cache[key] = res
+        return res
 
     @staticmethod
     def _coerce_arg(desc_t: str, val: object) -> object:
@@ -720,10 +435,7 @@ class MiniJvm:
                 return handler(self, None, arg_list)
             self.ensure_init(owner)
             return self.call(owner, name, desc, arg_list)
-        if isinstance(recv, JObj):
-            target = recv.cls
-        else:
-            target = owner
+        target = recv.cls if isinstance(recv, JObj) else owner
         v_handler = self._virtual_handlers.get((target, name, desc)) or self._virtual_handlers.get((owner, name, desc))
         if v_handler is not None:
             return v_handler(self, recv, arg_list)
@@ -781,6 +493,8 @@ class MiniJvm:
             }.get(name)
             if name in ("max", "min"):
                 v = (max if name == "max" else min)(args[0], args[1])  # type: ignore[arg-type]
+                if desc.endswith("J"):
+                    return L(v)
                 return type(args[0])(v)
             if fn is not None:
                 v = fn(args[0])  # type: ignore[arg-type]
@@ -796,6 +510,76 @@ class MiniJvm:
             return str(v0)
         if owner in ("java/lang/Integer", "java/lang/Long", "java/lang/Short", "java/lang/Byte", "java/lang/Character", "java/lang/Boolean") and name == "valueOf":
             return args[0]
+        if owner == "java/lang/Long":
+            if name == "rotateLeft":
+                x = int(args[0]) & _MASK64
+                d = int(args[1]) & 63
+                return i64(((x << d) | (x >> (64 - d))) if d else x)
+            if name == "rotateRight":
+                x = int(args[0]) & _MASK64
+                d = int(args[1]) & 63
+                return i64(((x >> d) | (x << (64 - d))) if d else x)
+        if owner == "java/lang/Integer":
+            if name == "rotateLeft":
+                x = int(args[0]) & _MASK32
+                d = int(args[1]) & 31
+                return i32(((x << d) | (x >> (32 - d))) if d else x)
+            if name == "rotateRight":
+                x = int(args[0]) & _MASK32
+                d = int(args[1]) & 31
+                return i32(((x >> d) | (x << (32 - d))) if d else x)
+        if owner == "java/nio/ByteBuffer" and name == "allocateDirect":
+            n = max(int(args[0]), 0)
+            bb = JObj("java/nio/ByteBuffer")
+            bb.fields["buf"] = bytearray(n)
+            bb.fields["pos"] = 0
+            bb.fields["order"] = ">"
+            return bb
+        if owner == "java/lang/System":
+            if name == "getProperty":
+                key = _as_py_str(args[0])
+                default_val = _as_py_str(args[1]) if len(args) > 1 and args[1] is not None else None
+                return self.sys_props.get(key, default_val)
+            if name == "getenv":
+                return self.env_vars.get(_as_py_str(args[0]))
+            if name == "load":
+                p = _as_py_str(args[0])
+                blob = bytes(self.vfs_files.get(p, b""))
+                self.loaded_libs.append((p, blob))
+                return None
+            if name == "arraycopy":
+                src, spos, dst, dpos, length = args[0], int(args[1]), args[2], int(args[3]), int(args[4])
+                if isinstance(src, JArr) and isinstance(dst, JArr) and length > 0:
+                    dst.data[dpos:dpos + length] = src.data[spos:spos + length]
+                return None
+            if name == "identityHashCode":
+                return i32(id(args[0]))
+        if owner == "java/lang/Thread" and name == "currentThread":
+            return JObj("java/lang/Thread")
+        if owner == "java/lang/invoke/MethodHandles" and name == "lookup":
+            lk = JObj("java/lang/invoke/MethodHandles$Lookup")
+            lk.fields["lookup_cls"] = self._call_stack_classes[-1] if self._call_stack_classes else ""
+            return lk
+        if owner == "java/io/File" and name == "createTempFile":
+            prefix = _as_py_str(args[0])
+            suffix = _as_py_str(args[1]) if args[1] is not None else ".tmp"
+            base_dir = "/vfs/tmp"
+            if len(args) >= 3 and isinstance(args[2], JObj):
+                base_dir = str(args[2].fields.get("path", base_dir)).rstrip("/\\")
+            self._vfs_tmp_seq += 1
+            path = f"{base_dir}/{prefix}{self._vfs_tmp_seq}{suffix}"
+            self.vfs_files.setdefault(path, bytearray())
+            fo = JObj("java/io/File")
+            fo.fields["path"] = path
+            return fo
+        if owner == "javax/crypto/SecretKeyFactory" and name == "getInstance":
+            o = JObj("javax/crypto/SecretKeyFactory")
+            o.fields["alg"] = _as_py_str(args[0])
+            return o
+        if owner == "javax/crypto/Cipher" and name == "getInstance":
+            o = JObj("javax/crypto/Cipher")
+            o.fields["alg"] = _as_py_str(args[0])
+            return o
         raise UnsupportedOpcodeError(f"static {owner}.{name}{desc}")
 
     def call(self, c_owner: str, name: str, desc: str, args: list[object], virtual_recv: Optional[object] = None) -> object:
@@ -808,466 +592,537 @@ class MiniJvm:
         return self.run(c, m, args)
 
     def run(self, c: ParsedClass, m: dict[str, object], args: list[object]) -> object:
-        key = (c.name, str(m["name"]), str(m["desc"]))
-        dec = self.decoded.get(key)
-        if dec is None:
+        cname = c.name
+        key = (cname, str(m["name"]), str(m["desc"]))
+        comp = self._compiled.get(key)
+        if comp is None:
             code = m["code"]
             assert isinstance(code, (bytes, bytearray))
-            dec = decode_bytecode(bytes(code))
-            self.decoded[key] = dec
+            comp = compile_bytecode(bytes(code), m["exc"])  # type: ignore[arg-type]
+            self._compiled[key] = comp
+        insns, exc_table = comp
         loc: list[object] = [None] * (int(m["maxl"]) + 2)
         i = 0
         for arg in args:
             loc[i] = arg
             i += 2 if isinstance(arg, (L, D)) else 1
         stack: list[object] = []
-        pc = 0
         push = stack.append
         pop = stack.pop
         cp = c.cp
-        while True:
-            self.steps += 1
-            if self.steps > self.max_steps:
-                raise UnsupportedOpcodeError("step budget")
-            try:
-                op, a, nxt = dec[pc]
-            except KeyError:
-                raise UnsupportedOpcodeError(f"bad pc {pc}")
-            try:
-                npc = nxt
-                if op == 0x00:
-                    pass
-                elif op == 0x01:
-                    push(None)
-                elif 0x02 <= op <= 0x08:
-                    push(op - 3)
-                elif op in (0x09, 0x0A):
-                    push(L(op - 9))
-                elif 0x0B <= op <= 0x0D:
-                    push(F(float(op - 0x0B)))
-                elif op in (0x0E, 0x0F):
-                    push(D(float(op - 0x0E)))
-                elif op in (0x10, 0x11):
-                    push(a[0])
-                elif op in (0x12, 0x13, 0x14):
-                    push(self.ldc(c, int(a[0])))
-                elif 0x15 <= op <= 0x19:
-                    push(loc[int(a[0])])
-                elif 0x1A <= op <= 0x2D:
-                    push(loc[(op - 0x1A) % 4])
-                elif op in (0x2E, 0x2F, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35):
-                    idx = int(pop())
-                    arr = pop()
-                    if arr is None:
-                        raise JavaThrow("java/lang/NullPointerException")
-                    if not isinstance(arr, JArr) or not (0 <= idx < len(arr.data)):
-                        raise JavaThrow("java/lang/ArrayIndexOutOfBoundsException")
-                    push(arr.data[idx])
-                elif 0x36 <= op <= 0x3A:
-                    loc[int(a[0])] = pop()
-                elif 0x3B <= op <= 0x4E:
-                    loc[(op - 0x3B) % 4] = pop()
-                elif 0x4F <= op <= 0x56:
-                    v = pop()
-                    idx = int(pop())
-                    arr = pop()
-                    if arr is None:
-                        raise JavaThrow("java/lang/NullPointerException")
-                    if not isinstance(arr, JArr) or not (0 <= idx < len(arr.data)):
-                        raise JavaThrow("java/lang/ArrayIndexOutOfBoundsException")
-                    if op == 0x54:
-                        v = ((int(v) + 128) & 0xFF) - 128
-                    elif op == 0x55:
-                        v = int(v) & 0xFFFF
-                    elif op == 0x56:
-                        v = ((int(v) + 32768) & 0xFFFF) - 32768
-                    arr.data[idx] = v
-                elif op == 0x57:
-                    pop()
-                elif op == 0x58:
-                    v = pop()
-                    if not isinstance(v, (L, D)):
-                        pop()
-                elif op == 0x59:
-                    push(stack[-1])
-                elif op == 0x5A:
-                    v1 = pop()
-                    v2 = pop()
-                    push(v1)
-                    push(v2)
-                    push(v1)
-                elif op == 0x5B:
-                    v1 = pop()
-                    v2 = pop()
-                    if isinstance(v2, (L, D)):
-                        push(v1)
-                        push(v2)
-                        push(v1)
-                    else:
-                        v3 = pop()
-                        push(v1)
-                        push(v3)
-                        push(v2)
-                        push(v1)
-                elif op == 0x5C:
-                    v1 = stack[-1]
-                    if isinstance(v1, (L, D)):
-                        push(v1)
-                    else:
-                        v2 = stack[-2]
-                        push(v2)
-                        push(v1)
-                elif op == 0x5D:
-                    v1 = pop()
-                    if isinstance(v1, (L, D)):
-                        v2 = pop()
-                        push(v1)
-                        push(v2)
-                        push(v1)
-                    else:
-                        v2 = pop()
-                        v3 = pop()
-                        push(v2)
-                        push(v1)
-                        push(v3)
-                        push(v2)
-                        push(v1)
-                elif op == 0x5E:
-                    v1 = pop()
-                    if isinstance(v1, (L, D)):
-                        v2 = pop()
-                        if isinstance(v2, (L, D)):
-                            push(v1)
-                            push(v2)
-                            push(v1)
-                        else:
-                            v3 = pop()
-                            push(v1)
-                            push(v3)
-                            push(v2)
-                            push(v1)
-                    else:
-                        v2 = pop()
-                        v3 = pop()
-                        if isinstance(v3, (L, D)):
-                            push(v2)
-                            push(v1)
-                            push(v3)
-                            push(v2)
-                            push(v1)
-                        else:
-                            v4 = pop()
-                            push(v2)
-                            push(v1)
-                            push(v4)
-                            push(v3)
-                            push(v2)
-                            push(v1)
-                elif op == 0x5F:
-                    v1 = pop()
-                    v2 = pop()
-                    push(v1)
-                    push(v2)
-                elif op == 0x60:
-                    b = pop(); x = pop(); push(i32(int(x) + int(b)))
-                elif op == 0x61:
-                    b = pop(); x = pop(); push(i64(int(x) + int(b)))
-                elif op == 0x62:
-                    b = pop(); x = pop(); push(f32(float(x) + float(b)))
-                elif op == 0x63:
-                    b = pop(); x = pop(); push(D(float(x) + float(b)))
-                elif op == 0x64:
-                    b = pop(); x = pop(); push(i32(int(x) - int(b)))
-                elif op == 0x65:
-                    b = pop(); x = pop(); push(i64(int(x) - int(b)))
-                elif op == 0x66:
-                    b = pop(); x = pop(); push(f32(float(x) - float(b)))
-                elif op == 0x67:
-                    b = pop(); x = pop(); push(D(float(x) - float(b)))
-                elif op == 0x68:
-                    b = pop(); x = pop(); push(i32(int(x) * int(b)))
-                elif op == 0x69:
-                    b = pop(); x = pop(); push(i64(int(x) * int(b)))
-                elif op == 0x6A:
-                    b = pop(); x = pop(); push(f32(float(x) * float(b)))
-                elif op == 0x6B:
-                    b = pop(); x = pop(); push(D(float(x) * float(b)))
-                elif op == 0x6C:
-                    b = pop(); x = pop(); push(i32(idiv(int(x), int(b))))
-                elif op == 0x6D:
-                    b = pop(); x = pop(); push(i64(idiv(int(x), int(b))))
-                elif op == 0x6E:
-                    b = pop(); x = pop(); push(f32(fdiv(float(x), float(b))))
-                elif op == 0x6F:
-                    b = pop(); x = pop(); push(D(fdiv(float(x), float(b))))
-                elif op == 0x70:
-                    b = pop(); x = pop(); push(i32(irem(int(x), int(b))))
-                elif op == 0x71:
-                    b = pop(); x = pop(); push(i64(irem(int(x), int(b))))
-                elif op in (0x72, 0x73):
-                    b = pop(); x = pop()
-                    fb = float(b)
-                    push((F if op == 0x72 else D)(math.fmod(float(x), fb) if fb else math.nan))
-                elif op == 0x74:
-                    push(i32(-int(pop())))
-                elif op == 0x75:
-                    push(i64(-int(pop())))
-                elif op == 0x76:
-                    push(F(-float(pop())))
-                elif op == 0x77:
-                    push(D(-float(pop())))
-                elif op == 0x78:
-                    b = pop(); x = pop(); push(i32(int(x) << (int(b) & 31)))
-                elif op == 0x79:
-                    b = pop(); x = pop(); push(i64(int(x) << (int(b) & 63)))
-                elif op == 0x7A:
-                    b = pop(); x = pop(); push(i32(int(x) >> (int(b) & 31)))
-                elif op == 0x7B:
-                    b = pop(); x = pop(); push(i64(int(x) >> (int(b) & 63)))
-                elif op == 0x7C:
-                    b = pop(); x = pop(); push(i32((int(x) & 0xFFFFFFFF) >> (int(b) & 31)))
-                elif op == 0x7D:
-                    b = pop(); x = pop(); push(i64((int(x) & 0xFFFFFFFFFFFFFFFF) >> (int(b) & 63)))
-                elif op == 0x7E:
-                    b = pop(); x = pop(); push(i32(int(x) & int(b)))
-                elif op == 0x7F:
-                    b = pop(); x = pop(); push(i64(int(x) & int(b)))
-                elif op == 0x80:
-                    b = pop(); x = pop(); push(i32(int(x) | int(b)))
-                elif op == 0x81:
-                    b = pop(); x = pop(); push(i64(int(x) | int(b)))
-                elif op == 0x82:
-                    b = pop(); x = pop(); push(i32(int(x) ^ int(b)))
-                elif op == 0x83:
-                    b = pop(); x = pop(); push(i64(int(x) ^ int(b)))
-                elif op == 0x84:
-                    li = int(a[0])
-                    loc[li] = i32(int(loc[li]) + int(a[1]))
-                elif op == 0x85:
-                    push(L(int(pop())))
-                elif op == 0x86:
-                    push(f32(float(pop())))
-                elif op == 0x87:
-                    push(D(float(pop())))
-                elif op == 0x88:
-                    push(i32(int(pop())))
-                elif op == 0x89:
-                    push(f32(float(pop())))
-                elif op == 0x8A:
-                    push(D(float(pop())))
-                elif op == 0x8B:
-                    push(d2i(float(pop())))
-                elif op == 0x8C:
-                    push(d2l(float(pop())))
-                elif op == 0x8D:
-                    push(D(float(pop())))
-                elif op == 0x8E:
-                    push(d2i(float(pop())))
-                elif op == 0x8F:
-                    push(d2l(float(pop())))
-                elif op == 0x90:
-                    push(f32(float(pop())))
-                elif op == 0x91:
-                    push(((int(pop()) + 128) & 0xFF) - 128)
-                elif op == 0x92:
-                    push(int(pop()) & 0xFFFF)
-                elif op == 0x93:
-                    push(((int(pop()) + 32768) & 0xFFFF) - 32768)
-                elif op == 0x94:
-                    b = int(pop()); x = int(pop()); push((x > b) - (x < b))
-                elif 0x95 <= op <= 0x98:
-                    b = float(pop()); x = float(pop())
-                    if x != x or b != b:
-                        push(-1 if op in (0x95, 0x97) else 1)
-                    else:
-                        push((x > b) - (x < b))
-                elif 0x99 <= op <= 0x9E:
-                    v = int(pop())
-                    if (
-                        (op == 0x99 and v == 0)
-                        or (op == 0x9A and v != 0)
-                        or (op == 0x9B and v < 0)
-                        or (op == 0x9C and v >= 0)
-                        or (op == 0x9D and v > 0)
-                        or (op == 0x9E and v <= 0)
-                    ):
-                        npc = int(a[0])
-                elif 0x9F <= op <= 0xA4:
-                    b = int(pop()); x = int(pop())
-                    if (
-                        (op == 0x9F and x == b)
-                        or (op == 0xA0 and x != b)
-                        or (op == 0xA1 and x < b)
-                        or (op == 0xA2 and x >= b)
-                        or (op == 0xA3 and x > b)
-                        or (op == 0xA4 and x <= b)
-                    ):
-                        npc = int(a[0])
-                elif op in (0xA5, 0xA6):
-                    b = pop(); x = pop()
-                    if (x is b) == (op == 0xA5):
-                        npc = int(a[0])
-                elif op in (0xA7, 0xC8):
-                    npc = int(a[0])
-                elif op == 0xAA:
-                    v = int(pop())
-                    lo = int(a[1])
-                    offs: list[int] = a[2]  # type: ignore[assignment]
-                    npc = offs[v - lo] if lo <= v < lo + len(offs) else int(a[0])
-                elif op == 0xAB:
-                    v = int(pop())
-                    pairs_map: dict[int, int] = a[1]  # type: ignore[assignment]
-                    npc = pairs_map.get(v, int(a[0]))
-                elif 0xAC <= op <= 0xB0:
-                    return pop()
-                elif op == 0xB1:
-                    return None
-                elif op == 0xB2:
-                    ow, nm, _ds = self.memberref(c, int(a[0]))
-                    push(self.get_static(ow, nm))
-                elif op == 0xB3:
-                    ow, nm, _ds = self.memberref(c, int(a[0]))
-                    v = pop()
-                    self.ensure_init(ow)
-                    self.set_static(ow, nm, v)
-                elif op == 0xB4:
-                    _ow, nm, ds = self.memberref(c, int(a[0]))
-                    o = pop()
-                    if o is None:
-                        raise JavaThrow("java/lang/NullPointerException")
-                    push(o.fields.get(nm, DEFAULT_PRIMITIVES.get(ds, None)))
-                elif op == 0xB5:
-                    _ow, nm, _ds = self.memberref(c, int(a[0]))
-                    v = pop()
-                    o = pop()
-                    if o is None:
-                        raise JavaThrow("java/lang/NullPointerException")
-                    o.fields[nm] = v
-                elif op in (0xB6, 0xB7, 0xB8, 0xB9):
-                    ow, nm, ds = self.memberref(c, int(a[0]))
-                    ats, ret = arg_types(ds)
-                    args_ = [pop() for _ in range(len(ats))][::-1]
-                    if op == 0xB8:
-                        self.ensure_init(ow)
-                        r = self.call(ow, nm, ds, args_)
-                    else:
-                        recv = pop()
-                        if recv is None:
-                            raise JavaThrow("java/lang/NullPointerException")
-                        target = recv.cls if isinstance(recv, JObj) and op != 0xB7 else ow
-                        vh = self._virtual_handlers.get((target, nm, ds)) or self._virtual_handlers.get((ow, nm, ds))
-                        if vh is not None:
-                            r = vh(self, recv, args_)
-                        else:
-                            cc, mm = self.find_method(target, nm, ds)
-                            if cc is not None and mm is not None and mm["code"]:
-                                r = self.run(cc, mm, [recv] + args_)
+        ip = 0
+        steps = self.steps
+        max_steps = self.max_steps
+        ldc_cache = self._ldc_cache
+        member_cache = self._member_cache
+        cp_cls_cache = self._cp_cls_cache
+        indy_desc_cache = self._indy_desc_cache
+        init_state = self.init_state
+        vhandlers = self._virtual_handlers
+        _L = L
+        _D = D
+        _F = F
+        _MISSING_ = _MISSING
+        _M32 = _MASK32
+        _S32 = _SIGN32
+        _O32 = _OFF32
+        _M64 = _MASK64
+        _S64 = _SIGN64
+        _O64 = _OFF64
+        _def_prims = DEFAULT_PRIMITIVES
+        _newarr_t = _NEWARR_TYPES
+        _i32 = i32
+        _i64 = i64
+        _f32 = f32
+        _d2i = d2i
+        _d2l = d2l
+        _idiv = idiv
+        _irem = irem
+        _fdiv = fdiv
+        _fmod = math.fmod
+        _nan = math.nan
+        _JObj = JObj
+        _JArr = JArr
+        _JavaThrow = JavaThrow
+        _isinst = isinstance
+
+        self._call_stack_classes.append(cname)
+        try:
+            while True:
+                try:
+                    while True:
+                        steps += 1
+                        if steps > max_steps:
+                            self.steps = steps
+                            raise UnsupportedOpcodeError("step budget")
+                        if ip < 0:
+                            self.steps = steps
+                            raise UnsupportedOpcodeError(f"bad ip {ip}")
+                        op, a0, a1, npc = insns[ip]
+
+                        if op < 0x57:
+                            if op < 0x2E:
+                                if op >= 0x1A:
+                                    push(loc[(op - 0x1A) & 3])
+                                elif op >= 0x15:
+                                    push(loc[a0])  # type: ignore[index]
+                                elif op >= 0x12:
+                                    ck = (cname, a0)
+                                    cv = ldc_cache.get(ck, _MISSING_)  # type: ignore[arg-type]
+                                    if cv is _MISSING_:
+                                        cv = self.ldc(c, a0)  # type: ignore[arg-type]
+                                    push(cv)
+                                elif op >= 0x10:
+                                    push(a0)
+                                elif op >= 0x02:
+                                    if op <= 0x08:
+                                        push(op - 3)
+                                    elif op <= 0x0A:
+                                        push(_L(op - 9))
+                                    elif op <= 0x0D:
+                                        push(_F(float(op - 0x0B)))
+                                    else:
+                                        push(_D(float(op - 0x0E)))
+                                elif op == 0x01:
+                                    push(None)
+                            elif op < 0x36:
+                                idx = int(pop())
+                                arr = pop()
+                                if arr is None:
+                                    raise _JavaThrow("java/lang/NullPointerException")
+                                if not _isinst(arr, _JArr) or not (0 <= idx < len(arr.data)):
+                                    raise _JavaThrow("java/lang/ArrayIndexOutOfBoundsException")
+                                push(arr.data[idx])
+                            elif op < 0x3B:
+                                loc[a0] = pop()  # type: ignore[index]
+                            elif op < 0x4F:
+                                loc[(op - 0x3B) & 3] = pop()
                             else:
-                                r = self.jdk_method(recv, ow, nm, ds, args_)
-                    if ret != "V":
-                        push(r)
-                elif op == 0xBA:
-                    ats, ret = arg_types(str(cp[cp[cp[int(a[0])][2]][2]][1]))  # type: ignore[index]
-                    args_ = [pop() for _ in range(len(ats))][::-1]
-                    concat_res = self._try_string_concat_indy(c, int(a[0]), args_, ats)
-                    if concat_res is not None:
-                        push(concat_res)
-                        pc = npc
-                        continue
-                    kind_, owner_, name_, desc_ = self.link_indy(c, int(a[0]))
-                    if kind_ == "virtual":
-                        recv_ = args_[0]
-                        if recv_ is None:
-                            raise JavaThrow("java/lang/NullPointerException")
-                        tgt_ = recv_.cls if isinstance(recv_, JObj) else owner_
-                        vh_ = self._virtual_handlers.get((tgt_, name_, desc_)) or self._virtual_handlers.get((owner_, name_, desc_))
-                        if vh_ is not None:
-                            r = vh_(self, recv_, args_[1:])
-                        else:
-                            cc_, mm_ = self.find_method(tgt_, name_, desc_)
-                            if cc_ is not None and mm_ is not None and mm_["code"]:
-                                r = self.run(cc_, mm_, [recv_] + args_[1:])
+                                v = pop()
+                                idx = int(pop())
+                                arr = pop()
+                                if arr is None:
+                                    raise _JavaThrow("java/lang/NullPointerException")
+                                if not _isinst(arr, _JArr) or not (0 <= idx < len(arr.data)):
+                                    raise _JavaThrow("java/lang/ArrayIndexOutOfBoundsException")
+                                if op == 0x54:
+                                    v = ((int(v) + 128) & 0xFF) - 128
+                                elif op == 0x55:
+                                    v = int(v) & 0xFFFF
+                                elif op == 0x56:
+                                    v = ((int(v) + 32768) & 0xFFFF) - 32768
+                                arr.data[idx] = v
+                        elif op < 0x85:
+                            if op < 0x60:
+                                if op == 0x59:
+                                    push(stack[-1])
+                                elif op == 0x57:
+                                    pop()
+                                elif op == 0x58:
+                                    v = pop()
+                                    if not _isinst(v, (_L, _D)):
+                                        pop()
+                                elif op == 0x5F:
+                                    v1 = pop(); v2 = pop(); push(v1); push(v2)
+                                elif op == 0x5A:
+                                    v1 = pop(); v2 = pop(); push(v1); push(v2); push(v1)
+                                elif op == 0x5B:
+                                    v1 = pop(); v2 = pop()
+                                    if _isinst(v2, (_L, _D)):
+                                        push(v1); push(v2); push(v1)
+                                    else:
+                                        v3 = pop(); push(v1); push(v3); push(v2); push(v1)
+                                elif op == 0x5C:
+                                    v1 = stack[-1]
+                                    if _isinst(v1, (_L, _D)):
+                                        push(v1)
+                                    else:
+                                        push(stack[-2]); push(v1)
+                                elif op == 0x5D:
+                                    v1 = pop()
+                                    if _isinst(v1, (_L, _D)):
+                                        v2 = pop(); push(v1); push(v2); push(v1)
+                                    else:
+                                        v2 = pop(); v3 = pop(); push(v2); push(v1); push(v3); push(v2); push(v1)
+                                else:
+                                    v1 = pop()
+                                    if _isinst(v1, (_L, _D)):
+                                        v2 = pop()
+                                        if _isinst(v2, (_L, _D)):
+                                            push(v1); push(v2); push(v1)
+                                        else:
+                                            v3 = pop(); push(v1); push(v3); push(v2); push(v1)
+                                    else:
+                                        v2 = pop(); v3 = pop()
+                                        if _isinst(v3, (_L, _D)):
+                                            push(v2); push(v1); push(v3); push(v2); push(v1)
+                                        else:
+                                            v4 = pop(); push(v2); push(v1); push(v4); push(v3); push(v2); push(v1)
+                            elif op == 0x84:
+                                r = (loc[a0] + a1) & _M32  # type: ignore[index,operator]
+                                loc[a0] = r - _O32 if r & _S32 else r  # type: ignore[index]
+                            elif op < 0x74:
+                                b = pop(); x = pop()
+                                if op == 0x60:
+                                    r = (x + b) & _M32; push(r - _O32 if r & _S32 else r)  # type: ignore[operator]
+                                elif op == 0x61:
+                                    r = (x + b) & _M64; push(_L(r - _O64 if r & _S64 else r))  # type: ignore[operator]
+                                elif op == 0x64:
+                                    r = (x - b) & _M32; push(r - _O32 if r & _S32 else r)  # type: ignore[operator]
+                                elif op == 0x65:
+                                    r = (x - b) & _M64; push(_L(r - _O64 if r & _S64 else r))  # type: ignore[operator]
+                                elif op == 0x68:
+                                    r = (x * b) & _M32; push(r - _O32 if r & _S32 else r)  # type: ignore[operator]
+                                elif op == 0x69:
+                                    r = (x * b) & _M64; push(_L(r - _O64 if r & _S64 else r))  # type: ignore[operator]
+                                elif op == 0x62:
+                                    push(_f32(float(x) + float(b)))
+                                elif op == 0x63:
+                                    push(_D(float(x) + float(b)))
+                                elif op == 0x66:
+                                    push(_f32(float(x) - float(b)))
+                                elif op == 0x67:
+                                    push(_D(float(x) - float(b)))
+                                elif op == 0x6A:
+                                    push(_f32(float(x) * float(b)))
+                                elif op == 0x6B:
+                                    push(_D(float(x) * float(b)))
+                                elif op == 0x6C:
+                                    push(_i32(_idiv(int(x), int(b))))
+                                elif op == 0x6D:
+                                    push(_i64(_idiv(int(x), int(b))))
+                                elif op == 0x6E:
+                                    push(_f32(_fdiv(float(x), float(b))))
+                                elif op == 0x6F:
+                                    push(_D(_fdiv(float(x), float(b))))
+                                elif op == 0x70:
+                                    push(_i32(_irem(int(x), int(b))))
+                                elif op == 0x71:
+                                    push(_i64(_irem(int(x), int(b))))
+                                else:
+                                    fb = float(b)
+                                    push((_F if op == 0x72 else _D)(_fmod(float(x), fb) if fb else _nan))
+                            elif op < 0x78:
+                                v = pop()
+                                if op == 0x74:
+                                    r = (-v) & _M32; push(r - _O32 if r & _S32 else r)  # type: ignore[operator]
+                                elif op == 0x75:
+                                    r = (-v) & _M64; push(_L(r - _O64 if r & _S64 else r))  # type: ignore[operator]
+                                elif op == 0x76:
+                                    push(_F(-float(v)))
+                                else:
+                                    push(_D(-float(v)))
                             else:
-                                r = self.jdk_method(recv_, owner_, name_, desc_, args_[1:])
-                    else:
-                        self.ensure_init(owner_)
-                        r = self.call(owner_, name_, desc_, args_)
-                    if ret != "V":
-                        push(r)
-                elif op == 0xBB:
-                    name = str(cp[cp[int(a[0])][1]][1])  # type: ignore[index]
-                    self.ensure_init(name)
-                    push(JObj(name))
-                elif op == 0xBC:
-                    et = {4: "Z", 5: "C", 6: "F", 7: "D", 8: "B", 9: "S", 10: "I", 11: "J"}[int(a[0])]
-                    n = int(pop())
-                    if n < 0:
-                        raise JavaThrow("java/lang/NegativeArraySizeException")
-                    push(JArr(et, n))
-                elif op == 0xBD:
-                    n = int(pop())
-                    if n < 0:
-                        raise JavaThrow("java/lang/NegativeArraySizeException")
-                    push(JArr("L", n))
-                elif op == 0xBE:
-                    arr = pop()
-                    if arr is None:
-                        raise JavaThrow("java/lang/NullPointerException")
-                    push(len(arr.data))
-                elif op == 0xBF:
-                    ex = pop()
-                    if isinstance(ex, JObj):
-                        msg = str(ex.fields.get("detailMessage", "")) if ex.fields.get("detailMessage") is not None else ""
-                        raise JavaThrow(ex.cls, obj=ex, message=msg)
-                    raise JavaThrow("java/lang/Throwable")
-                elif op == 0xC0:
-                    pass
-                elif op == 0xC1:
-                    tname = str(cp[cp[int(a[0])][1]][1])  # type: ignore[index]
-                    v = pop()
-                    if v is None:
-                        push(0)
-                    elif isinstance(v, JObj):
-                        push(1 if self.is_assignable(tname, v.cls) else 0)
-                    elif isinstance(v, str):
-                        push(1 if tname in ("java/lang/String", "java/lang/Object", "java/lang/CharSequence") else 0)
-                    elif isinstance(v, JArr):
-                        push(1 if tname in ("java/lang/Object", f"[{v.et}") else 0)
-                    else:
-                        push(1)
-                elif op in (0xC2, 0xC3):
-                    pop()
-                elif op == 0xC6:
-                    if pop() is None:
-                        npc = int(a[0])
-                elif op == 0xC7:
-                    if pop() is not None:
-                        npc = int(a[0])
-                elif op == 0xC5:
-                    raise UnsupportedOpcodeError("multianewarray")
-                else:
-                    raise UnsupportedOpcodeError(f"opcode 0x{op:x}")
-                pc = npc
-            except JavaThrow as jt:
-                handler = None
-                exc_table: list[tuple[int, int, int, int]] = m["exc"]  # type: ignore[assignment]
-                for s, e, h, t in exc_table:
-                    if s <= pc < e:
-                        if t == 0:
-                            handler = h
-                            break
-                        catch_cls = str(cp[cp[t][1]][1])  # type: ignore[index]
-                        if self.is_assignable(catch_cls, jt.cls):
-                            handler = h
-                            break
-                if handler is None:
-                    raise
-                stack.clear()
-                exc_obj = jt.obj if jt.obj is not None else JObj(jt.cls)
-                if jt.message and "detailMessage" not in exc_obj.fields:
-                    exc_obj.fields["detailMessage"] = jt.message
-                push(exc_obj)
-                pc = handler
+                                b = pop(); x = pop()
+                                if op == 0x7E:
+                                    r = (x & b) & _M32; push(r - _O32 if r & _S32 else r)  # type: ignore[operator]
+                                elif op == 0x7F:
+                                    r = (x & b) & _M64; push(_L(r - _O64 if r & _S64 else r))  # type: ignore[operator]
+                                elif op == 0x80:
+                                    r = (x | b) & _M32; push(r - _O32 if r & _S32 else r)  # type: ignore[operator]
+                                elif op == 0x81:
+                                    r = (x | b) & _M64; push(_L(r - _O64 if r & _S64 else r))  # type: ignore[operator]
+                                elif op == 0x82:
+                                    r = (x ^ b) & _M32; push(r - _O32 if r & _S32 else r)  # type: ignore[operator]
+                                elif op == 0x83:
+                                    r = (x ^ b) & _M64; push(_L(r - _O64 if r & _S64 else r))  # type: ignore[operator]
+                                elif op == 0x78:
+                                    r = (x << (b & 31)) & _M32; push(r - _O32 if r & _S32 else r)  # type: ignore[operator]
+                                elif op == 0x79:
+                                    r = (x << (b & 63)) & _M64; push(_L(r - _O64 if r & _S64 else r))  # type: ignore[operator]
+                                elif op == 0x7A:
+                                    r = (x >> (b & 31)) & _M32; push(r - _O32 if r & _S32 else r)  # type: ignore[operator]
+                                elif op == 0x7B:
+                                    r = (x >> (b & 63)) & _M64; push(_L(r - _O64 if r & _S64 else r))  # type: ignore[operator]
+                                elif op == 0x7C:
+                                    r = ((x & _M32) >> (b & 31)) & _M32; push(r - _O32 if r & _S32 else r)  # type: ignore[operator]
+                                else:
+                                    r = ((x & _M64) >> (b & 63)) & _M64; push(_L(r - _O64 if r & _S64 else r))  # type: ignore[operator]
+                        elif op < 0xAC:
+                            if op < 0x99:
+                                if op < 0x94:
+                                    v = pop()
+                                    if op == 0x85:
+                                        push(_L(int(v)))
+                                    elif op == 0x88:
+                                        push(_i32(int(v)))
+                                    elif op == 0x91:
+                                        push(((int(v) + 128) & 0xFF) - 128)
+                                    elif op == 0x92:
+                                        push(int(v) & 0xFFFF)
+                                    elif op == 0x93:
+                                        push(((int(v) + 32768) & 0xFFFF) - 32768)
+                                    elif op in (0x86, 0x89, 0x90):
+                                        push(_f32(float(v)))
+                                    elif op in (0x87, 0x8A, 0x8D):
+                                        push(_D(float(v)))
+                                    elif op in (0x8B, 0x8E):
+                                        push(_d2i(float(v)))
+                                    else:
+                                        push(_d2l(float(v)))
+                                elif op == 0x94:
+                                    b = pop(); x = pop(); push((x > b) - (x < b))  # type: ignore[operator]
+                                else:
+                                    b = float(pop()); x = float(pop())
+                                    if x != x or b != b:
+                                        push(-1 if op in (0x95, 0x97) else 1)
+                                    else:
+                                        push((x > b) - (x < b))
+                            elif op < 0x9F:
+                                v = pop()
+                                if (
+                                    (op == 0x99 and v == 0)
+                                    or (op == 0x9A and v != 0)
+                                    or (op == 0x9B and v < 0)  # type: ignore[operator]
+                                    or (op == 0x9C and v >= 0)  # type: ignore[operator]
+                                    or (op == 0x9D and v > 0)  # type: ignore[operator]
+                                    or (op == 0x9E and v <= 0)  # type: ignore[operator]
+                                ):
+                                    npc = a0  # type: ignore[assignment]
+                            elif op < 0xA5:
+                                b = pop(); x = pop()
+                                if (
+                                    (op == 0x9F and x == b)
+                                    or (op == 0xA0 and x != b)
+                                    or (op == 0xA1 and x < b)  # type: ignore[operator]
+                                    or (op == 0xA2 and x >= b)  # type: ignore[operator]
+                                    or (op == 0xA3 and x > b)  # type: ignore[operator]
+                                    or (op == 0xA4 and x <= b)  # type: ignore[operator]
+                                ):
+                                    npc = a0  # type: ignore[assignment]
+                            elif op == 0xA7:
+                                npc = a0  # type: ignore[assignment]
+                            elif op in (0xA5, 0xA6):
+                                b = pop(); x = pop()
+                                if (x is b) == (op == 0xA5):
+                                    npc = a0  # type: ignore[assignment]
+                            elif op == 0xAA:
+                                v = int(pop())
+                                dflt_ip, lo, offs_ips = a0  # type: ignore[misc]
+                                npc = offs_ips[v - lo] if lo <= v < a1 else dflt_ip
+                            elif op == 0xAB:
+                                v = int(pop())
+                                dflt_ip, pairs_ips = a0  # type: ignore[misc]
+                                npc = pairs_ips.get(v, dflt_ip)
+                            else:
+                                self.steps = steps
+                                raise UnsupportedOpcodeError(f"opcode 0x{op:x}")
+                        else:
+                            if op <= 0xB0:
+                                self.steps = steps
+                                return pop()
+                            if op == 0xB1:
+                                self.steps = steps
+                                return None
+                            if op <= 0xB9:
+                                mk = (cname, a0)
+                                info = member_cache.get(mk)  # type: ignore[arg-type]
+                                if info is None:
+                                    info = self._member_info(c, a0)  # type: ignore[arg-type]
+                                ow, nm, ds, n_args, ret = info
+                                if op == 0xB2:
+                                    self.steps = steps
+                                    push(self.get_static(ow, nm))
+                                    steps = self.steps
+                                elif op == 0xB3:
+                                    v = pop()
+                                    self.steps = steps
+                                    if ow not in init_state:
+                                        self.ensure_init(ow)
+                                    self.set_static(ow, nm, v)
+                                    steps = self.steps
+                                elif op == 0xB4:
+                                    o = pop()
+                                    if o is None:
+                                        raise _JavaThrow("java/lang/NullPointerException")
+                                    push(o.fields.get(nm, _def_prims.get(ds, None)))
+                                elif op == 0xB5:
+                                    v = pop(); o = pop()
+                                    if o is None:
+                                        raise _JavaThrow("java/lang/NullPointerException")
+                                    o.fields[nm] = v
+                                elif op == 0xB8:
+                                    if n_args:
+                                        args_ = stack[-n_args:]
+                                        del stack[-n_args:]
+                                    else:
+                                        args_ = []
+                                    self.steps = steps
+                                    if ow not in init_state:
+                                        self.ensure_init(ow)
+                                    r = self.call(ow, nm, ds, args_)
+                                    steps = self.steps
+                                    if ret != "V":
+                                        push(r)
+                                else:
+                                    if n_args:
+                                        args_ = stack[-n_args:]
+                                        del stack[-n_args:]
+                                    else:
+                                        args_ = []
+                                    recv = pop()
+                                    if recv is None:
+                                        raise _JavaThrow("java/lang/NullPointerException")
+                                    if _isinst(recv, _JArr) and nm == "clone":
+                                        cloned = _JArr(recv.et, len(recv.data))
+                                        cloned.data = list(recv.data)
+                                        r = cloned
+                                    else:
+                                        target = recv.cls if _isinst(recv, _JObj) and op != 0xB7 else ow
+                                        vh = vhandlers.get((target, nm, ds)) or vhandlers.get((ow, nm, ds))
+                                        self.steps = steps
+                                        if vh is not None:
+                                            r = vh(self, recv, args_)
+                                        else:
+                                            cc, mm = self.find_method(target, nm, ds)
+                                            if cc is not None and mm is not None and mm["code"]:
+                                                r = self.run(cc, mm, [recv] + args_)
+                                            else:
+                                                r = self.jdk_method(recv, ow, nm, ds, args_)
+                                        steps = self.steps
+                                        if op == 0xB7 and ow == "java/lang/String" and nm == "<init>" and _isinst(recv, _JObj) and "str_val" in recv.fields:
+                                            sval = str(recv.fields["str_val"])
+                                            for si in range(len(stack)):
+                                                if stack[si] is recv:
+                                                    stack[si] = sval
+                                            for li in range(len(loc)):
+                                                if loc[li] is recv:
+                                                    loc[li] = sval
+                                    if ret != "V":
+                                        push(r)
+                            elif op == 0xBA:
+                                idk = (cname, a0)
+                                idesc = indy_desc_cache.get(idk)  # type: ignore[arg-type]
+                                if idesc is None:
+                                    idesc = arg_types(str(cp[cp[cp[a0][2]][2]][1]))  # type: ignore[index]
+                                    indy_desc_cache[idk] = idesc  # type: ignore[arg-type]
+                                ats, ret = idesc
+                                n_args = len(ats)
+                                if n_args:
+                                    args_ = stack[-n_args:]
+                                    del stack[-n_args:]
+                                else:
+                                    args_ = []
+                                concat_res = self._try_string_concat_indy(c, a0, args_, ats)  # type: ignore[arg-type]
+                                if concat_res is not None:
+                                    push(concat_res)
+                                else:
+                                    self.steps = steps
+                                    kind_, owner_, name_, desc_ = self.link_indy(c, a0)  # type: ignore[arg-type]
+                                    if kind_ == "virtual":
+                                        recv_ = args_[0]
+                                        if recv_ is None:
+                                            raise _JavaThrow("java/lang/NullPointerException")
+                                        tgt_ = recv_.cls if _isinst(recv_, _JObj) else owner_
+                                        vh_ = vhandlers.get((tgt_, name_, desc_)) or vhandlers.get((owner_, name_, desc_))
+                                        if vh_ is not None:
+                                            r = vh_(self, recv_, args_[1:])
+                                        else:
+                                            cc_, mm_ = self.find_method(tgt_, name_, desc_)
+                                            if cc_ is not None and mm_ is not None and mm_["code"]:
+                                                r = self.run(cc_, mm_, [recv_] + args_[1:])
+                                            else:
+                                                r = self.jdk_method(recv_, owner_, name_, desc_, args_[1:])
+                                    else:
+                                        if owner_ not in init_state:
+                                            self.ensure_init(owner_)
+                                        r = self.call(owner_, name_, desc_, args_)
+                                    steps = self.steps
+                                    if ret != "V":
+                                        push(r)
+                            elif op == 0xBB:
+                                ck = (cname, a0)
+                                name = cp_cls_cache.get(ck)  # type: ignore[arg-type]
+                                if name is None:
+                                    name = str(cp[cp[a0][1]][1])  # type: ignore[index]
+                                    cp_cls_cache[ck] = name  # type: ignore[arg-type]
+                                if name not in init_state:
+                                    self.steps = steps
+                                    self.ensure_init(name)
+                                    steps = self.steps
+                                push(_JObj(name))
+                            elif op == 0xBC:
+                                n = int(pop())
+                                if n < 0:
+                                    raise _JavaThrow("java/lang/NegativeArraySizeException")
+                                push(_JArr(_newarr_t[a0], n))  # type: ignore[index]
+                            elif op == 0xBD:
+                                n = int(pop())
+                                if n < 0:
+                                    raise _JavaThrow("java/lang/NegativeArraySizeException")
+                                push(_JArr("L", n))
+                            elif op == 0xBE:
+                                arr = pop()
+                                if arr is None:
+                                    raise _JavaThrow("java/lang/NullPointerException")
+                                push(len(arr.data))
+                            elif op == 0xBF:
+                                ex = pop()
+                                if _isinst(ex, _JObj):
+                                    msg = str(ex.fields.get("detailMessage", "")) if ex.fields.get("detailMessage") is not None else ""
+                                    raise _JavaThrow(ex.cls, obj=ex, message=msg)
+                                raise _JavaThrow("java/lang/Throwable")
+                            elif op == 0xC0:
+                                pass
+                            elif op == 0xC1:
+                                ck = (cname, a0)
+                                tname = cp_cls_cache.get(ck)  # type: ignore[arg-type]
+                                if tname is None:
+                                    tname = str(cp[cp[a0][1]][1])  # type: ignore[index]
+                                    cp_cls_cache[ck] = tname  # type: ignore[arg-type]
+                                v = pop()
+                                if v is None:
+                                    push(0)
+                                elif _isinst(v, _JObj):
+                                    push(1 if self.is_assignable(tname, v.cls) else 0)
+                                elif _isinst(v, str):
+                                    push(1 if tname in ("java/lang/String", "java/lang/Object", "java/lang/CharSequence") else 0)
+                                elif _isinst(v, _JArr):
+                                    push(1 if tname in ("java/lang/Object", f"[{v.et}") else 0)
+                                else:
+                                    push(1)
+                            elif op in (0xC2, 0xC3):
+                                pop()
+                            elif op == 0xC6:
+                                if pop() is None:
+                                    npc = a0  # type: ignore[assignment]
+                            elif op == 0xC7:
+                                if pop() is not None:
+                                    npc = a0  # type: ignore[assignment]
+                            elif op == 0xC8:
+                                npc = a0  # type: ignore[assignment]
+                            elif op == 0xC5:
+                                self.steps = steps
+                                raise UnsupportedOpcodeError("multianewarray")
+                            else:
+                                self.steps = steps
+                                raise UnsupportedOpcodeError(f"opcode 0x{op:x}")
+
+                        ip = npc
+                except _JavaThrow as jt:
+                    self.steps = steps
+                    handler_ip = -1
+                    for s_ip, e_ip, h_ip, t in exc_table:
+                        if s_ip <= ip < e_ip:
+                            if t == 0:
+                                handler_ip = h_ip
+                                break
+                            catch_cls = str(cp[cp[t][1]][1])  # type: ignore[index]
+                            if self.is_assignable(catch_cls, jt.cls):
+                                handler_ip = h_ip
+                                break
+                    if handler_ip < 0:
+                        raise
+                    stack.clear()
+                    exc_obj = jt.obj if jt.obj is not None else _JObj(jt.cls)
+                    if jt.message and "detailMessage" not in exc_obj.fields:
+                        exc_obj.fields["detailMessage"] = jt.message
+                    push(exc_obj)
+                    ip = handler_ip
+                    steps = self.steps
+        finally:
+            self.steps = steps
+            self._call_stack_classes.pop()
 
     def _try_string_concat_indy(
         self,
@@ -1368,10 +1223,49 @@ class MiniJvm:
         c.indy_cache[idx] = res
         return res
 
+    def _java_hash(self, obj: object) -> int:
+        if obj is None:
+            return 0
+        if isinstance(obj, str):
+            h = 0
+            for ch in obj:
+                h = (31 * h + ord(ch)) & _MASK32
+            return i32(h)
+        if isinstance(obj, L):
+            u = int(obj) & _MASK64
+            return i32(u ^ (u >> 32))
+        if isinstance(obj, int):
+            return i32(int(obj))
+        if isinstance(obj, JObj):
+            cc, mm = self.find_method(obj.cls, "hashCode", "()I")
+            if cc is not None and mm is not None and mm["code"]:
+                return i32(int(self.run(cc, mm, [obj])))
+            return i32(id(obj))
+        return i32(hash(obj))
+
+    def _java_equals(self, a: object, b: object) -> bool:
+        if a is b:
+            return True
+        if a is None or b is None:
+            return False
+        if isinstance(a, int) and isinstance(b, int):
+            if isinstance(a, L) != isinstance(b, L):
+                return False
+            return int(a) == int(b)
+        if isinstance(a, JObj):
+            cc, mm = self.find_method(a.cls, "equals", "(Ljava/lang/Object;)Z")
+            if cc is not None and mm is not None and mm["code"]:
+                return bool(self.run(cc, mm, [a, b]))
+        return a == b
+
     def jdk_method(self, recv: object, owner: str, name: str, desc: str, args: list[object]) -> object:
         vh = self._virtual_handlers.get((owner, name, desc))
         if vh is not None:
             return vh(self, recv, args)
+        if isinstance(recv, JArr) and name == "clone":
+            cloned = JArr(recv.et, len(recv.data))
+            cloned.data = list(recv.data)
+            return cloned
         if isinstance(recv, int) and name in ("intValue", "longValue", "shortValue", "byteValue", "booleanValue", "charValue"):
             return recv
         if isinstance(recv, float) and name in ("floatValue", "doubleValue"):
@@ -1384,6 +1278,17 @@ class MiniJvm:
                     return JObj("java/lang/ClassLoader")
                 if name == "getName":
                     return cls_name.replace("/", ".")
+                if name == "getResourceAsStream":
+                    res_path = _as_py_str(args[0])
+                    if not res_path.startswith("/") and "/" in cls_name:
+                        res_path = cls_name.rsplit("/", 1)[0] + "/" + res_path
+                    raw = self.read_resource(res_path)
+                    if raw is None:
+                        return None
+                    bis = JObj("java/io/ByteArrayInputStream")
+                    bis.fields["data"] = raw
+                    bis.fields["pos"] = 0
+                    return bis
                 if name == "getAnnotation":
                     if args and isinstance(args[0], JObj):
                         ann_name = str(args[0].fields.get("name", "")).replace(".", "/")
@@ -1393,19 +1298,341 @@ class MiniJvm:
                             o.fields.update(anns[ann_name])
                             return o
                     return None
-            elif rc == "java/lang/invoke/MethodHandles$Lookup" and name in ("findVirtual", "findStatic"):
-                mh = JObj("java/lang/invoke/MethodHandle")
-                mh.fields.update(
-                    mh_kind="virtual" if name == "findVirtual" else "static",
-                    mh_owner=args[0].fields["name"],  # type: ignore[attr-defined]
-                    mh_name=args[1],
-                    mh_desc=args[2].fields["desc"],  # type: ignore[attr-defined]
-                )
-                return mh
+            elif rc == "java/lang/invoke/MethodHandles$Lookup":
+                if name == "lookupClass":
+                    co = JObj("java/lang/Class")
+                    co.fields["name"] = str(recv.fields.get("lookup_cls", ""))
+                    return co
+                if name in ("findVirtual", "findStatic"):
+                    mh = JObj("java/lang/invoke/MethodHandle")
+                    mh.fields.update(
+                        mh_kind="virtual" if name == "findVirtual" else "static",
+                        mh_owner=args[0].fields["name"],  # type: ignore[attr-defined]
+                        mh_name=args[1],
+                        mh_desc=args[2].fields["desc"],  # type: ignore[attr-defined]
+                    )
+                    return mh
             elif rc == "java/lang/invoke/MethodHandle" and name == "asType":
                 return recv
-            elif name == "getMessage" and self.is_assignable("java/lang/Throwable", rc):
-                return recv.fields.get("detailMessage")
+            elif rc == "java/nio/ByteBuffer":
+                if name == "order":
+                    if args and isinstance(args[0], JObj):
+                        recv.fields["order"] = str(args[0].fields.get("order", ">"))
+                    return recv
+                if name == "clear":
+                    recv.fields["pos"] = 0
+                    return recv
+                if name == "putInt":
+                    buf: bytearray = recv.fields["buf"]  # type: ignore[assignment]
+                    pos = int(recv.fields["pos"])
+                    ord_c = str(recv.fields.get("order", ">"))
+                    struct.pack_into(f"{ord_c}i", buf, pos, i32(int(args[0])))
+                    recv.fields["pos"] = pos + 4
+                    return recv
+                if name == "getInt":
+                    buf = recv.fields["buf"]  # type: ignore[assignment]
+                    pos = int(args[0]) if args else int(recv.fields["pos"])
+                    ord_c = str(recv.fields.get("order", ">"))
+                    val = struct.unpack_from(f"{ord_c}i", buf, pos)[0]
+                    if not args:
+                        recv.fields["pos"] = pos + 4
+                    return val
+                if name == "position":
+                    if args:
+                        recv.fields["pos"] = int(args[0])
+                        return recv
+                    return int(recv.fields["pos"])
+            elif rc == "java/io/ByteArrayInputStream":
+                raw_data: bytes = recv.fields.get("data", b"")  # type: ignore[assignment]
+                pos = int(recv.fields.get("pos", 0))
+                if name == "read":
+                    if not args:
+                        if pos >= len(raw_data):
+                            return -1
+                        recv.fields["pos"] = pos + 1
+                        return raw_data[pos]
+                    b_arr = args[0]
+                    if len(args) >= 3:
+                        off, length = int(args[1]), int(args[2])
+                    else:
+                        off, length = 0, len(b_arr.data) if isinstance(b_arr, JArr) else 0
+                    if length <= 0:
+                        return 0
+                    if pos >= len(raw_data):
+                        return -1
+                    chunk = raw_data[pos:pos + length]
+                    recv.fields["pos"] = pos + len(chunk)
+                    if isinstance(b_arr, JArr):
+                        lut = _SIGNED_BYTE_LUT
+                        b_arr.data[off:off + len(chunk)] = [lut[bv] for bv in chunk]
+                    return len(chunk)
+                if name == "close":
+                    return None
+            elif rc == "java/io/ByteArrayOutputStream":
+                if name == "<init>":
+                    recv.fields["buf"] = bytearray()
+                    return None
+                if name == "write":
+                    buf_out: bytearray = recv.fields.setdefault("buf", bytearray())  # type: ignore[assignment]
+                    if desc == "(I)V":
+                        buf_out.append(int(args[0]) & 0xFF)
+                    elif isinstance(args[0], JArr):
+                        off = int(args[1]) if len(args) > 1 else 0
+                        ln = int(args[2]) if len(args) > 2 else len(args[0].data) - off
+                        buf_out.extend((int(args[0].data[off + k]) & 0xFF) for k in range(max(0, ln)))
+                    return None
+                if name == "toByteArray":
+                    buf_out = recv.fields.get("buf", bytearray())
+                    assert isinstance(buf_out, (bytes, bytearray))
+                    out = JArr("B", len(buf_out))
+                    out.data = [((b + 128) & 0xFF) - 128 for b in buf_out]
+                    return out
+                if name == "size":
+                    buf_out = recv.fields.get("buf", bytearray())
+                    return len(buf_out) if isinstance(buf_out, (bytes, bytearray)) else 0
+                if name == "reset":
+                    recv.fields["buf"] = bytearray()
+                    return None
+                if name in ("close", "flush"):
+                    return None
+            elif rc == "java/util/zip/Inflater":
+                if name == "<init>":
+                    nowrap = bool(args[0]) if args else False
+                    recv.fields["dec"] = zlib.decompressobj(-zlib.MAX_WBITS if nowrap else zlib.MAX_WBITS)
+                    return None
+                if name == "end":
+                    return None
+            elif rc == "java/util/zip/InflaterInputStream":
+                if name == "<init>":
+                    recv.fields["src"] = args[0]
+                    if len(args) > 1:
+                        recv.fields["inf"] = args[1]
+                    else:
+                        default_inf = JObj("java/util/zip/Inflater")
+                        default_inf.fields["dec"] = zlib.decompressobj(zlib.MAX_WBITS)
+                        recv.fields["inf"] = default_inf
+                    recv.fields["buf_sz"] = int(args[2]) if len(args) > 2 else 512
+                    recv.fields["pending"] = bytearray()
+                    recv.fields["eof"] = False
+                    return None
+                if name == "read":
+                    pending: bytearray = recv.fields["pending"]  # type: ignore[assignment]
+                    src_stream = recv.fields["src"]
+                    inf_obj: JObj = recv.fields["inf"]  # type: ignore[assignment]
+                    dec = inf_obj.fields["dec"]
+                    buf_sz = max(int(recv.fields.get("buf_sz", 4096)), 65536)
+                    while len(pending) == 0 and not recv.fields["eof"]:
+                        if getattr(dec, "eof", False):
+                            recv.fields["eof"] = True
+                            break
+                        fast_read = src_stream.fields.get("_fast_read_bytes") if isinstance(src_stream, JObj) else None
+                        if callable(fast_read):
+                            enc_bytes = fast_read(buf_sz)
+                            if not enc_bytes:
+                                tail = dec.flush()  # type: ignore[attr-defined]
+                                if tail:
+                                    pending.extend(tail)
+                                recv.fields["eof"] = True
+                                break
+                            out_chunk = dec.decompress(enc_bytes)  # type: ignore[attr-defined]
+                            if out_chunk:
+                                pending.extend(out_chunk)
+                            continue
+                        tmp_arr = JArr("B", buf_sz)
+                        src_cls = src_stream.cls if isinstance(src_stream, JObj) else "java/io/InputStream"
+                        vh_r = self._virtual_handlers.get((src_cls, "read", "([BII)I"))
+                        if vh_r is not None:
+                            n_read = int(vh_r(self, src_stream, [tmp_arr, 0, buf_sz]))
+                        else:
+                            cc_r, mm_r = self.find_method(src_cls, "read", "([BII)I")
+                            if cc_r is not None and mm_r is not None and mm_r["code"]:
+                                n_read = int(self.run(cc_r, mm_r, [src_stream, tmp_arr, 0, buf_sz]))
+                            else:
+                                n_read = int(self.jdk_method(src_stream, src_cls, "read", "([BII)I", [tmp_arr, 0, buf_sz]))
+                        if n_read <= 0:
+                            tail = dec.flush()  # type: ignore[attr-defined]
+                            if tail:
+                                pending.extend(tail)
+                            recv.fields["eof"] = True
+                            break
+                        enc_bytes = bytes((int(b) & 0xFF) for b in tmp_arr.data[:n_read])
+                        out_chunk = dec.decompress(enc_bytes)  # type: ignore[attr-defined]
+                        if out_chunk:
+                            pending.extend(out_chunk)
+                    if not args:
+                        if not pending:
+                            return -1
+                        b0 = pending[0]
+                        del pending[0]
+                        return b0
+                    b_arr = args[0]
+                    if len(args) >= 3:
+                        off, length = int(args[1]), int(args[2])
+                    else:
+                        off, length = 0, len(b_arr.data) if isinstance(b_arr, JArr) else 0
+                    if length <= 0:
+                        return 0
+                    if not pending:
+                        return -1
+                    take = min(length, len(pending))
+                    chunk = bytes(pending[:take])
+                    del pending[:take]
+                    if isinstance(b_arr, JArr):
+                        lut = _SIGNED_BYTE_LUT
+                        b_arr.data[off:off + take] = [lut[bv] for bv in chunk]
+                    return take
+                if name == "close":
+                    src_stream = recv.fields.get("src")
+                    if isinstance(src_stream, JObj):
+                        self.invoke(src_stream.cls, "close", "()V", [], recv=src_stream)
+                    return None
+            elif rc == "java/io/File":
+                if name == "<init>":
+                    if len(args) == 1:
+                        recv.fields["path"] = _as_py_str(args[0])
+                    elif len(args) == 2:
+                        p = args[0].fields.get("path", "") if isinstance(args[0], JObj) else _as_py_str(args[0])
+                        recv.fields["path"] = f"{str(p).rstrip('/\\')}/{_as_py_str(args[1])}"
+                    return None
+                if name == "getAbsolutePath":
+                    return str(recv.fields.get("path", ""))
+                if name == "mkdirs":
+                    return 1
+                if name == "deleteOnExit":
+                    return None
+                if name == "delete":
+                    self.vfs_files.pop(str(recv.fields.get("path", "")), None)
+                    return 1
+            elif rc == "java/io/FileOutputStream":
+                if name == "<init>":
+                    fobj = args[0]
+                    path = str(fobj.fields.get("path", "")) if isinstance(fobj, JObj) else _as_py_str(fobj)
+                    recv.fields["path"] = path
+                    self.vfs_files[path] = bytearray()
+                    return None
+                if name == "write":
+                    path = str(recv.fields.get("path", ""))
+                    dst_buf = self.vfs_files.setdefault(path, bytearray())
+                    if desc == "(I)V":
+                        dst_buf.append(int(args[0]) & 0xFF)
+                    elif isinstance(args[0], JArr):
+                        off = int(args[1]) if len(args) > 1 else 0
+                        length = int(args[2]) if len(args) > 2 else (len(args[0].data) - off)
+                        if length > 0:
+                            dst_buf.extend((bv & 0xFF) for bv in args[0].data[off:off + length])
+                    return None
+                if name == "close":
+                    return None
+            elif rc == "java/io/InputStream" and name in ("<init>", "close"):
+                return None
+            elif rc in ("java/util/HashMap", "java/util/concurrent/ConcurrentHashMap"):
+                if name == "<init>":
+                    recv.fields.setdefault("buckets", {})
+                    return None
+                buckets: dict[int, list[tuple[object, object]]] = recv.fields.setdefault("buckets", {})  # type: ignore[assignment]
+                if name == "get":
+                    key = args[0]
+                    h = self._java_hash(key)
+                    for ek, ev in buckets.get(h, ()):
+                        if self._java_equals(ek, key):
+                            return ev
+                    return None
+                if name == "containsKey":
+                    key = args[0]
+                    h = self._java_hash(key)
+                    for ek, _ev in buckets.get(h, ()):
+                        if self._java_equals(ek, key):
+                            return 1
+                    return 0
+                if name == "put":
+                    key, val = args[0], args[1]
+                    h = self._java_hash(key)
+                    bkt = buckets.setdefault(h, [])
+                    for idx, (ek, ev) in enumerate(bkt):
+                        if self._java_equals(ek, key):
+                            bkt[idx] = (ek, val)
+                            return ev
+                    bkt.append((key, val))
+                    return None
+                if name == "putIfAbsent":
+                    key, val = args[0], args[1]
+                    h = self._java_hash(key)
+                    bkt = buckets.setdefault(h, [])
+                    for ek, ev in bkt:
+                        if self._java_equals(ek, key):
+                            return ev
+                    bkt.append((key, val))
+                    return None
+                if name == "remove":
+                    key = args[0]
+                    h = self._java_hash(key)
+                    bkt = buckets.get(h)
+                    if bkt is not None:
+                        for idx, (ek, ev) in enumerate(bkt):
+                            if self._java_equals(ek, key):
+                                del bkt[idx]
+                                if not bkt:
+                                    del buckets[h]
+                                return ev
+                    return None
+            elif rc == "javax/crypto/spec/DESKeySpec" and name == "<init>":
+                arr = args[0]
+                recv.fields["key"] = bytes((int(b) & 0xFF) for b in arr.data[:8]) if isinstance(arr, JArr) else b"\x00" * 8
+                return None
+            elif rc == "javax/crypto/spec/IvParameterSpec" and name == "<init>":
+                arr = args[0]
+                recv.fields["iv"] = bytes((int(b) & 0xFF) for b in arr.data[:8]) if isinstance(arr, JArr) else b"\x00" * 8
+                return None
+            elif rc == "javax/crypto/SecretKeyFactory" and name == "generateSecret":
+                spec = args[0]
+                ko = JObj("javax/crypto/SecretKey")
+                ko.fields["key"] = spec.fields.get("key", b"\x00" * 8) if isinstance(spec, JObj) else b"\x00" * 8
+                return ko
+            elif rc == "javax/crypto/Cipher":
+                if name == "init":
+                    recv.fields["mode"] = int(args[0])
+                    recv.fields["key"] = args[1].fields.get("key", b"\x00" * 8) if isinstance(args[1], JObj) else b"\x00" * 8
+                    recv.fields["iv"] = args[2].fields.get("iv", b"\x00" * 8) if (len(args) > 2 and isinstance(args[2], JObj)) else b"\x00" * 8
+                    return None
+                if name == "doFinal":
+                    arr = args[0]
+                    raw_in = bytes((int(b) & 0xFF) for b in arr.data) if isinstance(arr, JArr) else b""
+                    key8: bytes = recv.fields.get("key", b"\x00" * 8)  # type: ignore[assignment]
+                    iv8: bytes = recv.fields.get("iv", b"\x00" * 8)  # type: ignore[assignment]
+                    mode = int(recv.fields.get("mode", 2))
+                    res_b = _des_cbc_encrypt(key8, iv8, raw_in) if mode == 1 else _des_cbc_decrypt(key8, iv8, raw_in)
+                    out_arr = JArr("B", len(res_b))
+                    out_arr.data = [((bv + 128) & 0xFF) - 128 for bv in res_b]
+                    return out_arr
+            elif rc == "java/lang/Thread" and name == "getId":
+                return L(1)
+            elif rc == "java/lang/String" and name == "<init>":
+                if desc == "([BLjava/nio/charset/Charset;)V":
+                    b_arr = args[0]
+                    cs_name = str(args[1].fields.get("name", "utf-8")) if isinstance(args[1], JObj) else "utf-8"
+                    raw_b = bytes((int(b) & 0xFF) for b in b_arr.data) if isinstance(b_arr, JArr) else b""
+                    recv.fields["str_val"] = raw_b.decode(cs_name, errors="replace")
+                    return None
+                if desc == "([C)V":
+                    c_arr = args[0]
+                    recv.fields["str_val"] = "".join(chr(int(c) & 0xFFFF) for c in c_arr.data) if isinstance(c_arr, JArr) else ""
+                    return None
+                if desc == "(Ljava/lang/String;)V":
+                    recv.fields["str_val"] = _as_py_str(args[0])
+                    return None
+                if desc == "([B)V":
+                    b_arr = args[0]
+                    raw_b = bytes((int(b) & 0xFF) for b in b_arr.data) if isinstance(b_arr, JArr) else b""
+                    recv.fields["str_val"] = raw_b.decode("utf-8", errors="replace")
+                    return None
+            elif self.is_assignable("java/lang/Throwable", rc):
+                if name == "getMessage":
+                    return recv.fields.get("detailMessage")
+                if name == "initCause":
+                    recv.fields["cause"] = args[0] if args else None
+                    return recv
+                if name == "addSuppressed":
+                    return None
             elif rc in self.classes and rc in self.raw:
                 anns = self.cls(rc)
                 if anns is not None and (name in recv.fields):
@@ -1423,7 +1650,7 @@ class MiniJvm:
             arr.data = parts
             return arr
         if isinstance(recv, str) or owner in ("java/lang/String", "java/lang/CharSequence"):
-            s = str(recv)
+            s = _as_py_str(recv)
             if name == "length":
                 return len(s)
             if name == "charAt":
@@ -1433,18 +1660,37 @@ class MiniJvm:
             if name == "isEmpty":
                 return 1 if not s else 0
             if name == "equals":
-                return 1 if s == args[0] else 0
+                return 1 if (args[0] is not None and isinstance(args[0], (str, JObj)) and s == _as_py_str(args[0])) else 0
             if name == "hashCode":
                 h = 0
                 for ch in s:
-                    h = (31 * h + ord(ch)) & 0xFFFFFFFF
+                    h = (31 * h + ord(ch)) & _MASK32
                 return i32(h)
             if name == "substring":
                 return s[int(args[0]):int(args[1])] if len(args) > 1 else s[int(args[0]):]
             if name == "concat":
-                return s + str(args[0])
+                return s + _as_py_str(args[0])
             if name == "intern":
                 return self.intern.setdefault(s, s)
+            if name == "contains":
+                return 1 if _as_py_str(args[0]) in s else 0
+            if name == "startsWith":
+                return 1 if s.startswith(_as_py_str(args[0])) else 0
+            if name == "trim":
+                return s.strip()
+            if name == "toLowerCase":
+                return s.lower()
+            if name == "toCharArray":
+                carr = JArr("C", len(s))
+                carr.data = [ord(ch) for ch in s]
+                return carr
+            if name == "getBytes":
+                enc = _as_py_str(args[0]) if args else "utf-8"
+                enc_map = {"UTF-8": "utf-8", "ISO-8859-1": "latin-1", "US-ASCII": "ascii"}
+                raw_b = s.encode(enc_map.get(enc.upper(), enc), errors="replace")
+                barr = JArr("B", len(raw_b))
+                barr.data = [((bv + 128) & 0xFF) - 128 for bv in raw_b]
+                return barr
         if owner == "java/lang/StringBuilder" and isinstance(recv, JObj):
             if name == "append":
                 v = args[0]
@@ -1453,7 +1699,7 @@ class MiniJvm:
                 elif desc.startswith("(Z)"):
                     recv.items.append("true" if v else "false")
                 else:
-                    recv.items.append("null" if v is None else str(v))
+                    recv.items.append("null" if v is None else _as_py_str(v))
                 return recv
             if name == "toString":
                 return "".join(str(x) for x in recv.items)
@@ -1462,16 +1708,23 @@ class MiniJvm:
         if name == "<init>":
             if isinstance(recv, JObj):
                 if owner == "java/lang/StringBuilder":
-                    recv.items = [ch for ch in args[0]] if (args and isinstance(args[0], str)) else []
+                    recv.items = [ch for ch in _as_py_str(args[0])] if (args and args[0] is not None) else []
                 elif self.is_assignable("java/lang/Throwable", owner):
-                    if args and isinstance(args[0], str):
-                        recv.fields["detailMessage"] = args[0]
+                    if args and args[0] is not None:
+                        recv.fields["detailMessage"] = _as_py_str(args[0])
+                    if len(args) > 1:
+                        recv.fields["cause"] = args[1]
+                elif owner in ("java/util/ArrayList", "java/util/Vector"):
+                    if args and isinstance(args[0], JObj):
+                        recv.items = list(args[0].items)
+                    else:
+                        recv.items = []
                 elif owner == "java/lang/Object":
                     pass
                 else:
                     recv.items = list(args)
             return None
-        if owner in ("java/util/Set", "java/util/HashSet", "java/util/List", "java/util/ArrayList", "java/util/Collection") and isinstance(recv, JObj):
+        if owner in ("java/util/Set", "java/util/HashSet", "java/util/List", "java/util/ArrayList", "java/util/Vector", "java/util/Collection") and isinstance(recv, JObj):
             if name == "add":
                 recv.items.append(args[0])
                 return 1
@@ -1482,6 +1735,13 @@ class MiniJvm:
                 if not (0 <= idx < len(recv.items)):
                     raise JavaThrow("java/lang/IndexOutOfBoundsException")
                 return recv.items[idx]
+            if name == "set":
+                idx = int(args[0])
+                if not (0 <= idx < len(recv.items)):
+                    raise JavaThrow("java/lang/IndexOutOfBoundsException")
+                prev = recv.items[idx]
+                recv.items[idx] = args[1]
+                return prev
         if owner == "java/lang/Object":
             if name == "equals":
                 return 1 if recv is args[0] else 0
@@ -1489,6 +1749,11 @@ class MiniJvm:
                 return i32(id(recv))
             if name == "toString":
                 return f"{recv.cls}@{id(recv):x}" if isinstance(recv, JObj) else str(recv)
+            if name == "clone" and isinstance(recv, JObj):
+                cloned_obj = JObj(recv.cls)
+                cloned_obj.fields = dict(recv.fields)
+                cloned_obj.items = list(recv.items)
+                return cloned_obj
         if name == "ordinal":
             return 0
         raise UnsupportedOpcodeError(f"virtual {owner}.{name}{desc}")

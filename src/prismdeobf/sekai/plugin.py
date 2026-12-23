@@ -8,11 +8,11 @@ from prismdeobf.api import ContextKey, ExtensionRegistrar, FunctionUnit, NativeS
 from prismdeobf.api.spi import EmitArtifact
 
 from .config import DEFAULT_SEKAI_LAYOUT, SekaiImageLayout
-from .expr import StaticMemory
-from .ir_extractor import extract_all_methods_ir
-from .jvm_lifter import lift_ir_bundle, load_jar_method_static_flags
 from .patcher import patch_jar_with_bundle
-from .vm_devirt import extract_vm_specs
+from .stage1_unpack import bootstrap_sekai_session, discover_sekai_layout, extract_sekai_loader_artifacts, static_unpack_sekai_pe64
+from .stage2_devirt import StaticMemory, extract_vm_specs
+from .stage3_ir import extract_all_methods_ir
+from .stage4_lift import lift_ir_bundle, load_jar_method_static_flags
 
 SEKAI_IR_KEY = "sekai.java_ir"
 SEKAI_MEM_KEY = "sekai.static_memory"
@@ -35,13 +35,30 @@ class SekaiDevirtPass:
         layout = self._config.get("layout")
         eff_layout = layout if isinstance(layout, SekaiImageLayout) else DEFAULT_SEKAI_LAYOUT
 
+        src_jar = self._config.get("src_jar")
+        executors = None
+        strip_prefix = str(self._config.get("strip_prefix") or "")
+        loader_class = str(self._config.get("loader_class") or "")
+
         mem_obj = self._config.get("static_memory")
         if isinstance(mem_obj, StaticMemory):
             mem = mem_obj
         elif work_dir is not None:
             mem = StaticMemory.from_workspace(work_dir, manifest_path=manifest_path, layout=layout if isinstance(layout, SekaiImageLayout) else None)
+        elif src_jar is not None:
+            jar_bytes = Path(src_jar).read_bytes()
+            artifacts = extract_sekai_loader_artifacts(jar_bytes)
+            unpack_res = static_unpack_sekai_pe64(artifacts.raw_dll_bytes)
+            dyn_layout, dyn_execs = discover_sekai_layout(artifacts.raw_dll_bytes, unpack_res.unpacked_image, unpack_res)
+            ws = bootstrap_sekai_session(artifacts, unpack_res, dyn_layout, dyn_execs, jar_bytes)
+            mem = ws.static_memory
+            executors = list(ws.executors)
+            if not strip_prefix:
+                strip_prefix = artifacts.strip_prefix
+            if not loader_class:
+                loader_class = artifacts.loader_class
         else:
-            return PassResult.no_op("未提供 Sekai static_memory 或 work_dir，跳过 VMP 反虚拟化")
+            return PassResult.no_op("未提供 Sekai static_memory、work_dir 或 src_jar，跳过 VMP 反虚拟化")
 
         bindings = self._config.get("bindings")
         if bindings is None:
@@ -49,7 +66,12 @@ class SekaiDevirtPass:
         if not bindings:
             return PassResult.no_op("未发现 Sekai 方法绑定")
 
-        specs = extract_vm_specs(mem.dump, list(bindings), layout=mem.layout if mem.layout else eff_layout)
+        specs = extract_vm_specs(
+            mem.dump,
+            list(bindings),
+            layout=mem.layout if mem.layout else eff_layout,
+            executors=executors,
+        )
         ir_result = extract_all_methods_ir(mem, specs, list(bindings))
         summary = ir_result["summary"]
         session.put_ext(SEKAI_MEM_CTX, mem)
@@ -58,7 +80,10 @@ class SekaiDevirtPass:
         session.attributes[SEKAI_MEM_KEY] = mem
         session.attributes[SEKAI_VMS_KEY] = specs
         session.attributes[SEKAI_IR_KEY] = ir_result
-        src_jar = self._config.get("src_jar")
+        if strip_prefix:
+            session.attributes["sekai.strip_prefix"] = strip_prefix
+        if loader_class:
+            session.attributes["sekai.loader_class"] = loader_class
         if src_jar is not None:
             flags = load_jar_method_static_flags(src_jar)
             session.put_ext(SEKAI_STATIC_FLAGS_CTX, flags)
@@ -122,7 +147,13 @@ class SekaiJvmBundleEmitter:
         src_jar: Optional[str] = session.attributes.get("sekai.src_jar")  # type: ignore[assignment]
         patch_out_jar: Optional[str] = session.attributes.get("sekai.patch_out_jar")  # type: ignore[assignment]
         if src_jar and patch_out_jar:
-            pr = patch_jar_with_bundle(src_jar, bundle_path, patch_out_jar)
+            pr = patch_jar_with_bundle(
+                src_jar,
+                bundle_path,
+                patch_out_jar,
+                strip_prefix=str(session.attributes.get("sekai.strip_prefix") or ""),
+                loader_class=str(session.attributes.get("sekai.loader_class") or ""),
+            )
             if not pr.succeeded:
                 raise RuntimeError(f"SekaiJarPatcher 合回失败:\n{pr.stdout}\n{pr.stderr}")
             files.append(Path(patch_out_jar))

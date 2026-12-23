@@ -222,6 +222,49 @@ class JniHostAbi:
         self.captured_strings: list[str] = []
         self.defined_classes: dict[str, bytes] = {}
         self._install_sandbox_java_stubs()
+        self._install_builtin_java_stubs()
+
+    def _install_builtin_java_stubs(self) -> None:
+        self.register_java_stub(
+            "java/lang/management/ManagementFactory",
+            "getRuntimeMXBean",
+            "()Ljava/lang/management/RuntimeMXBean;",
+            lambda _a: _JObj("java/lang/management/RuntimeMXBean"),
+        )
+        self.register_java_stub(
+            "java/lang/management/RuntimeMXBean",
+            "getInputArguments",
+            "()Ljava/util/List;",
+            lambda _a: _JObj("java/util/ArrayList", []),
+        )
+        self.register_java_stub("java/util/List", "size", "()I", lambda _a: 0)
+        self.register_java_stub("java/util/ArrayList", "size", "()I", lambda _a: 0)
+
+    def _is_subclass(self, sub_cls: str, target_cls: str) -> bool:
+        sub = sub_cls.replace(".", "/")
+        target = target_cls.replace(".", "/")
+        if not target:
+            return False
+        if sub == target or target == "java/lang/Object":
+            return True
+        if self._jar_index is None:
+            return False
+        visited: set[str] = set()
+        queue = [sub]
+        while queue:
+            cur = queue.pop(0)
+            if cur in visited:
+                continue
+            visited.add(cur)
+            if cur == target:
+                return True
+            meta = self._jar_index.get_class(cur)
+            if meta is None:
+                continue
+            if meta.super_name:
+                queue.append(meta.super_name)
+            queue.extend(meta.interfaces)
+        return False
 
     def _install_sandbox_java_stubs(self) -> None:
         if self.sandbox is None:
@@ -585,11 +628,19 @@ class JniHostAbi:
             return 0
         return _handler
 
-    def _read_call_args(self, emu: EmuContext, args: AbiArgs, sig: str, is_array_form: bool, is_va_form: bool = False) -> list[object]:
+    def _read_call_args(
+        self,
+        emu: EmuContext,
+        args: AbiArgs,
+        sig: str,
+        is_array_form: bool,
+        is_va_form: bool = False,
+        first_arg_idx: int = 3,
+    ) -> list[object]:
         params, _ret = parse_jvm_signature(sig)
         out: list[object] = []
         if is_array_form or (is_va_form and self._arch_kind == ArchKind.X86_64):
-            arr_ptr = args.u64(3)
+            arr_ptr = args.u64(first_arg_idx)
             if not arr_ptr or not emu.memory.is_mapped(arr_ptr, max(len(params), 1) * 8):
                 return []
             for idx, desc in enumerate(params):
@@ -608,7 +659,7 @@ class JniHostAbi:
                     h = self._read_ptr(emu, slot_va)
                     out.append(self._h2o.get(h))
         else:
-            ai = 3
+            ai = first_arg_idx
             for desc in params:
                 if desc in ("Z", "B", "C", "S", "I"):
                     out.append(args.i32(ai) if desc in ("B", "S", "I") else args.u32(ai))
@@ -799,15 +850,43 @@ class JniHostAbi:
 
     def _jni_ref_exc_obj_op(self, emu: EmuContext, args: AbiArgs, name: str) -> Optional[int]:
         if name in (
-            "ReleaseStringChars", "GetStringRegion", "GetStringUTFRegion", "EnsureLocalCapacity", "PushLocalFrame",
+            "ReleaseStringChars", "EnsureLocalCapacity", "PushLocalFrame",
             "ReleaseStringUTFChars", "DeleteLocalRef", "DeleteGlobalRef", "DeleteWeakGlobalRef", "MonitorEnter", "MonitorExit",
         ):
+            return 0
+        if name == "GetStringRegion":
+            obj = self._h2o.get(args.u64(1))
+            start, length, buf = args.i32(2), args.i32(3), args.u64(4)
+            text = obj.value if isinstance(obj, _JObj) and isinstance(obj.value, str) else ""
+            if buf and start >= 0 and length > 0:
+                sub = text[start:start + length]
+                emu.memory.write(buf, sub.encode("utf-16le"))
+            return 0
+        if name == "GetStringUTFRegion":
+            obj = self._h2o.get(args.u64(1))
+            start, length, buf = args.i32(2), args.i32(3), args.u64(4)
+            text = obj.value if isinstance(obj, _JObj) and isinstance(obj.value, str) else ""
+            if buf and start >= 0 and length >= 0:
+                sub = text[start:start + length]
+                emu.memory.write(buf, _encode_mutf8(sub) + b"\x00")
             return 0
         if name in ("PopLocalFrame", "NewGlobalRef", "NewLocalRef", "NewWeakGlobalRef"):
             return args.u64(1)
         if name == "GetSuperclass":
-            return self._find_class_handle("java/lang/Object")
-        if name in ("IsAssignableFrom", "GetObjectRefType"):
+            cls_obj = self._h2o.get(args.u64(1))
+            cls_name = cls_obj.value if isinstance(cls_obj, _JObj) and isinstance(cls_obj.value, str) else ""
+            meta = self._jar_index.get_class(cls_name) if (self._jar_index is not None and cls_name) else None
+            return self._find_class_handle(meta.super_name if (meta is not None and meta.super_name) else "java/lang/Object")
+        if name == "IsAssignableFrom":
+            sub_obj = self._h2o.get(args.u64(1))
+            sup_obj = self._h2o.get(args.u64(2))
+            sub_name = sub_obj.value if isinstance(sub_obj, _JObj) and isinstance(sub_obj.value, str) else ""
+            sup_name = sup_obj.value if isinstance(sup_obj, _JObj) and isinstance(sup_obj.value, str) else ""
+            if sub_name and sup_name and self._jar_index is not None:
+                if self._jar_index.get_class(sub_name) is not None and self._jar_index.get_class(sup_name) is not None:
+                    return 1 if self._is_subclass(sub_name, sup_name) else 0
+            return 1
+        if name == "GetObjectRefType":
             return 1
         if name in ("FromReflectedMethod", "FromReflectedField", "ToReflectedMethod", "ToReflectedField", "GetModule"):
             return self._alloc_handle(_JObj("reflect"))
@@ -865,7 +944,7 @@ class JniHostAbi:
             cls_obj = self._h2o.get(args.u64(2))
             target_cls = cls_obj.value if isinstance(cls_obj, _JObj) and isinstance(cls_obj.value, str) else ""
             if isinstance(obj, _JObj):
-                return 1 if obj.cls == target_cls or target_cls == "java/lang/Object" else 0
+                return 1 if self._is_subclass(obj.cls, target_cls) else 0
             return 0
         if name == "IsSameObject":
             return 1 if args.u64(1) == args.u64(2) else 0
@@ -1007,7 +1086,14 @@ class JniHostAbi:
         mid_obj = self._h2o.get(args.u64(mid_idx))
         if not isinstance(mid_obj, _JMember):
             return 0
-        call_args = [] if is_nonvirtual else self._read_call_args(emu, args, mid_obj.sig, is_arr_form, is_va_form)
+        call_args = self._read_call_args(
+            emu,
+            args,
+            mid_obj.sig,
+            is_arr_form,
+            is_va_form,
+            first_arg_idx=4 if is_nonvirtual else 3,
+        )
         key = (mid_obj.cls, mid_obj.name, mid_obj.sig)
         tgt = f"{mid_obj.cls}.{mid_obj.name}{mid_obj.sig}"
         handled, mocked = self._consult_controller(emu, name, tgt, call_args, ret_type)

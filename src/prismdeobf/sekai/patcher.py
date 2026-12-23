@@ -43,6 +43,7 @@ def patch_jar_with_bundle(
     bridge_dir: Optional[Path | str] = None,
     asm_jars: Optional[Sequence[Path | str]] = None,
     strip_prefix: str = "",
+    loader_class: str = "",
     keep_loader: bool = False,
     allow_remaining_native: bool = False,
     timeout: float = 180.0,
@@ -70,6 +71,8 @@ def patch_jar_with_bundle(
     ]
     if strip_prefix:
         cmd.extend(["--strip-prefix", strip_prefix])
+    if loader_class:
+        cmd.extend(["--loader-class", loader_class])
     if keep_loader:
         cmd.append("--keep-loader")
     if allow_remaining_native:

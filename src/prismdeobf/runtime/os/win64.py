@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import collections
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -138,6 +139,9 @@ _DEFAULT_EXPORTS: dict[str, tuple[str, ...]] = {
         "memcpy", "memmove", "memset", "memcmp", "memchr",
         "strlen", "strcmp", "strncmp", "strcpy", "strncpy", "wcslen",
         "strtol", "strtoul", "strtoll", "strtoull", "fwrite",
+        "fmod", "fmodf", "sqrt", "sqrtf", "floor", "ceil",
+        "strchr", "strstr", "strcat", "strncat", "wcscmp", "wcsncmp",
+        "atoi", "atof", "_chkstk", "__chkstk", "__C_specific_handler",
         "_initterm", "_initterm_e", "_crt_atexit",
         "_configure_narrow_argv", "_initialize_narrow_environment",
         "_initialize_onexit_table", "_register_onexit_function", "_execute_onexit_table",
@@ -150,6 +154,9 @@ _DEFAULT_EXPORTS: dict[str, tuple[str, ...]] = {
         "memcpy", "memmove", "memset", "memcmp", "memchr",
         "strlen", "strcmp", "strncmp", "strcpy", "strncpy", "wcslen",
         "strtol", "strtoul", "strtoll", "strtoull", "fwrite",
+        "fmod", "fmodf", "sqrt", "sqrtf", "floor", "ceil",
+        "strchr", "strstr", "strcat", "strncat", "wcscmp", "wcsncmp",
+        "atoi", "atof", "_chkstk", "__chkstk", "__C_specific_handler",
         "_initterm", "_initterm_e", "_crt_atexit",
         "_initialize_onexit_table", "_register_onexit_function", "_execute_onexit_table",
         "_configure_narrow_argv", "_initialize_narrow_environment",
@@ -569,7 +576,8 @@ class Win64PeOsEnv(CrtMemoryMixin):
         self.register_api_handler("ntdll.dll", "RtlRemoveVectoredExceptionHandler", lambda _e, a: self._exc.remove_veh(a.u64(0)))
         self.register_api_handler("ntdll.dll", "RtlGetVersion", self._api_get_version_ex)
         self.register_api_handler("ntdll.dll", "RtlCaptureContext", self._api_rtl_capture_context)
-        self.register_api_handler("ntdll.dll", "RtlLookupFunctionEntry", lambda _e, _a: 0)
+        self.register_api_handler("ntdll.dll", "RtlLookupFunctionEntry", self._api_rtl_lookup_function_entry)
+        self.register_api_handler("ntdll.dll", "RtlUnwindEx", lambda _e, _a: 0)
         self.register_api_handler("ntdll.dll", "RtlInitializeCriticalSection", lambda _e, _a: 0)
         self.register_api_handler("ntdll.dll", "RtlEnterCriticalSection", lambda _e, _a: 0)
         self.register_api_handler("ntdll.dll", "RtlLeaveCriticalSection", lambda _e, _a: 0)
@@ -633,6 +641,23 @@ class Win64PeOsEnv(CrtMemoryMixin):
         self.register_api_handler("msvcrt.dll", "strtoul", self._api_strtol)
         self.register_api_handler("msvcrt.dll", "strtoll", self._api_strtol)
         self.register_api_handler("msvcrt.dll", "strtoull", self._api_strtol)
+        self.register_api_handler("msvcrt.dll", "fmod", self._api_fmod)
+        self.register_api_handler("msvcrt.dll", "fmodf", self._api_fmodf)
+        self.register_api_handler("msvcrt.dll", "sqrt", self._api_sqrt)
+        self.register_api_handler("msvcrt.dll", "sqrtf", self._api_sqrtf)
+        self.register_api_handler("msvcrt.dll", "floor", self._api_floor)
+        self.register_api_handler("msvcrt.dll", "ceil", self._api_ceil)
+        self.register_api_handler("msvcrt.dll", "strchr", self._api_strchr)
+        self.register_api_handler("msvcrt.dll", "strstr", self._api_strstr)
+        self.register_api_handler("msvcrt.dll", "strcat", self._api_strcat)
+        self.register_api_handler("msvcrt.dll", "strncat", self._api_strncat)
+        self.register_api_handler("msvcrt.dll", "wcscmp", self._api_wcscmp)
+        self.register_api_handler("msvcrt.dll", "wcsncmp", self._api_wcsncmp)
+        self.register_api_handler("msvcrt.dll", "atoi", self._api_atoi)
+        self.register_api_handler("msvcrt.dll", "atof", self._api_atof)
+        self.register_api_handler("msvcrt.dll", "_chkstk", lambda _e, _a: 0)
+        self.register_api_handler("msvcrt.dll", "__chkstk", lambda _e, _a: 0)
+        self.register_api_handler("msvcrt.dll", "__C_specific_handler", lambda _e, _a: 0)
         self.register_api_handler("msvcrt.dll", "fwrite", lambda _e, a: a.u64(2))
         self.register_api_handler("msvcrt.dll", "_crt_atexit", lambda _e, _a: 0)
         self.register_api_handler("msvcrt.dll", "_initialize_onexit_table", lambda _e, _a: 0)
@@ -781,6 +806,119 @@ class Win64PeOsEnv(CrtMemoryMixin):
             emu.memory.write_u64(end_ptr, ptr + (m.end(1) if m else 0))
         return val & MASK64
 
+    @staticmethod
+    def _ret_f64(emu: EmuContext, val: float) -> int:
+        bits = struct.unpack("<Q", struct.pack("<d", float(val)))[0]
+        if hasattr(emu, "write_xmm_u128"):
+            emu.write_xmm_u128(0, bits)
+        return bits
+
+    @staticmethod
+    def _ret_f32(emu: EmuContext, val: float) -> int:
+        bits = struct.unpack("<I", struct.pack("<f", float(val)))[0]
+        if hasattr(emu, "write_xmm_u128"):
+            emu.write_xmm_u128(0, bits)
+        return bits
+
+    def _api_fmod(self, emu: EmuContext, args: AbiArgs) -> int:
+        x, y = args.f64(0), args.f64(1)
+        val = float("nan") if (y == 0.0 or math.isnan(x) or math.isnan(y) or math.isinf(x)) else math.fmod(x, y)
+        return self._ret_f64(emu, val)
+
+    def _api_fmodf(self, emu: EmuContext, args: AbiArgs) -> int:
+        x, y = args.f32(0), args.f32(1)
+        val = float("nan") if (y == 0.0 or math.isnan(x) or math.isnan(y) or math.isinf(x)) else math.fmod(x, y)
+        return self._ret_f32(emu, val)
+
+    def _api_sqrt(self, emu: EmuContext, args: AbiArgs) -> int:
+        x = args.f64(0)
+        return self._ret_f64(emu, float("nan") if x < 0.0 else math.sqrt(x))
+
+    def _api_sqrtf(self, emu: EmuContext, args: AbiArgs) -> int:
+        x = args.f32(0)
+        return self._ret_f32(emu, float("nan") if x < 0.0 else math.sqrt(x))
+
+    def _api_floor(self, emu: EmuContext, args: AbiArgs) -> int:
+        x = args.f64(0)
+        return self._ret_f64(emu, x if (math.isnan(x) or math.isinf(x)) else float(math.floor(x)))
+
+    def _api_ceil(self, emu: EmuContext, args: AbiArgs) -> int:
+        x = args.f64(0)
+        return self._ret_f64(emu, x if (math.isnan(x) or math.isinf(x)) else float(math.ceil(x)))
+
+    def _api_strchr(self, emu: EmuContext, args: AbiArgs) -> int:
+        ptr, ch = args.u64(0), args.u32(1) & 0xFF
+        if not ptr:
+            return 0
+        raw = emu.memory.read_cstr(ptr, 65536).encode("utf-8", errors="replace") + b"\x00"
+        idx = raw.find(bytes((ch,)))
+        return ptr + idx if idx >= 0 else 0
+
+    def _api_strstr(self, emu: EmuContext, args: AbiArgs) -> int:
+        hptr, nptr = args.u64(0), args.u64(1)
+        if not hptr or not nptr:
+            return 0
+        hay = emu.memory.read_cstr(hptr, 65536).encode("utf-8", errors="replace")
+        ndl = emu.memory.read_cstr(nptr, 65536).encode("utf-8", errors="replace")
+        if not ndl:
+            return hptr
+        idx = hay.find(ndl)
+        return hptr + idx if idx >= 0 else 0
+
+    def _api_strcat(self, emu: EmuContext, args: AbiArgs) -> int:
+        dst, src = args.u64(0), args.u64(1)
+        if dst and src:
+            cur = emu.memory.read_cstr(dst, 65536)
+            add = emu.memory.read_cstr(src, 65536)
+            emu.memory.write_cstr(dst, cur + add)
+        return dst
+
+    def _api_strncat(self, emu: EmuContext, args: AbiArgs) -> int:
+        dst, src, n = args.u64(0), args.u64(1), args.u64(2)
+        if dst and src:
+            cur = emu.memory.read_cstr(dst, 65536)
+            add = emu.memory.read_cstr(src, 65536)[:n]
+            emu.memory.write_cstr(dst, cur + add)
+        return dst
+
+    def _api_wcscmp(self, emu: EmuContext, args: AbiArgs) -> int:
+        a = emu.memory.read_wstr(args.u64(0)) if args.u64(0) else ""
+        b = emu.memory.read_wstr(args.u64(1)) if args.u64(1) else ""
+        return 0 if a == b else (-1 if a < b else 1)
+
+    def _api_wcsncmp(self, emu: EmuContext, args: AbiArgs) -> int:
+        n = args.u64(2)
+        a = (emu.memory.read_wstr(args.u64(0)) if args.u64(0) else "")[:n]
+        b = (emu.memory.read_wstr(args.u64(1)) if args.u64(1) else "")[:n]
+        return 0 if a == b else (-1 if a < b else 1)
+
+    def _api_atoi(self, emu: EmuContext, args: AbiArgs) -> int:
+        ptr = args.u64(0)
+        txt = emu.memory.read_cstr(ptr, 64) if ptr else ""
+        m = re.match(r"\s*([+-]?\d+)", txt)
+        return (int(m.group(1), 10) & 0xFFFFFFFF) if m else 0
+
+    def _api_atof(self, emu: EmuContext, args: AbiArgs) -> int:
+        ptr = args.u64(0)
+        txt = emu.memory.read_cstr(ptr, 64) if ptr else ""
+        m = re.match(r"\s*([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)", txt)
+        val = float(m.group(1)) if m else 0.0
+        return self._ret_f64(emu, val)
+
+    def _api_rtl_lookup_function_entry(self, emu: EmuContext, args: AbiArgs) -> int:
+        pc = args.u64(0)
+        img_base_out = args.u64(1)
+        entry = self._exc.lookup_function(pc)
+        if entry is None:
+            if img_base_out:
+                emu.memory.write_u64(img_base_out, 0)
+            return 0
+        if img_base_out:
+            emu.memory.write_u64(img_base_out, self._exc.image_base)
+        buf = self._alloc_sys(12)
+        emu.memory.write(buf, struct.pack("<III", entry.begin_rva, entry.end_rva, entry.unwind_info_rva))
+        return buf
+
     def _api_wsprintf_w(self, emu: EmuContext, args: AbiArgs) -> int:
         dst, fmt_ptr = args.u64(0), args.u64(1)
         fmt = emu.memory.read_wstr(fmt_ptr, 300) if fmt_ptr else ""
@@ -860,10 +998,13 @@ class Win64PeOsEnv(CrtMemoryMixin):
         base = query_addr & ~0xFFF
         prot = emu.memory.prot_of(base)
         if prot is None:
-            mbi = struct.pack("<QQQIIQII", base, 0, 0, 0x1000, 0x10000, 0, 0x01, 0)
+            mbi = struct.pack("<QQIIQIIII", base, 0, 0, 0, 0x1000, 0x10000, 0x01, 0, 0)
         else:
             win_p = self._prot_to_win(prot)
-            mbi = struct.pack("<QQQIIQII", base, base, win_p, 0x10000, 0x1000, 0, win_p, 0x20000)
+            reg_size = PAGE
+            while reg_size < 0x100000 and emu.memory.prot_of(base + reg_size) == prot:
+                reg_size += PAGE
+            mbi = struct.pack("<QQIIQIIII", base, base, win_p, 0, reg_size, 0x1000, win_p, 0x20000, 0)
         emu.memory.write(buf, mbi[:length])
         return min(len(mbi), length)
 

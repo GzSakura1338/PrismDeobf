@@ -15,8 +15,11 @@ import org.objectweb.asm.tree.InvokeDynamicInsnNode;
 import org.objectweb.asm.tree.JumpInsnNode;
 import org.objectweb.asm.tree.LabelNode;
 import org.objectweb.asm.tree.LdcInsnNode;
+import org.objectweb.asm.tree.LookupSwitchInsnNode;
 import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
+import org.objectweb.asm.tree.MultiANewArrayInsnNode;
+import org.objectweb.asm.tree.TableSwitchInsnNode;
 import org.objectweb.asm.tree.TryCatchBlockNode;
 import org.objectweb.asm.tree.TypeInsnNode;
 import org.objectweb.asm.tree.VarInsnNode;
@@ -141,7 +144,10 @@ public final class SekaiJarPatcher {
         INSN_OPS.put("BASTORE", Opcodes.BASTORE);
         INSN_OPS.put("CASTORE", Opcodes.CASTORE);
         INSN_OPS.put("SASTORE", Opcodes.SASTORE);
+        INSN_OPS.put("NOP", Opcodes.NOP);
         INSN_OPS.put("ARRAYLENGTH", Opcodes.ARRAYLENGTH);
+        INSN_OPS.put("MONITORENTER", Opcodes.MONITORENTER);
+        INSN_OPS.put("MONITOREXIT", Opcodes.MONITOREXIT);
         INSN_OPS.put("ATHROW", Opcodes.ATHROW);
         INSN_OPS.put("IRETURN", Opcodes.IRETURN);
         INSN_OPS.put("LRETURN", Opcodes.LRETURN);
@@ -290,6 +296,34 @@ public final class SekaiJarPatcher {
                     }
                     mn.instructions.add(new JumpInsnNode(JUMP_OPS.get((String) ins.get("opcode")), target));
                 }
+                case "MULTIANEWARRAY" -> {
+                    String desc = (String) ins.get("desc");
+                    int dims = ((Number) ins.get("dims")).intValue();
+                    mn.instructions.add(new MultiANewArrayInsnNode(desc, dims));
+                }
+                case "TABLESWITCH" -> {
+                    int min = ((Number) ins.get("min")).intValue();
+                    int max = ((Number) ins.get("max")).intValue();
+                    LabelNode dflt = labels.get((String) ins.get("default"));
+                    List<String> tgts = (List<String>) ins.get("labels");
+                    LabelNode[] arr = new LabelNode[tgts.size()];
+                    for (int k = 0; k < tgts.size(); k++) {
+                        arr[k] = labels.get(tgts.get(k));
+                    }
+                    mn.instructions.add(new TableSwitchInsnNode(min, max, dflt, arr));
+                }
+                case "LOOKUPSWITCH" -> {
+                    LabelNode dflt = labels.get((String) ins.get("default"));
+                    List<Number> keyList = (List<Number>) ins.get("keys");
+                    List<String> tgts = (List<String>) ins.get("labels");
+                    int[] keys = new int[keyList.size()];
+                    LabelNode[] arr = new LabelNode[tgts.size()];
+                    for (int k = 0; k < keyList.size(); k++) {
+                        keys[k] = keyList.get(k).intValue();
+                        arr[k] = labels.get(tgts.get(k));
+                    }
+                    mn.instructions.add(new LookupSwitchInsnNode(dflt, keys, arr));
+                }
                 default -> throw new IllegalArgumentException("Unknown insn op: " + op);
             }
         }
@@ -306,8 +340,26 @@ public final class SekaiJarPatcher {
         }
     }
 
-    private static boolean stripClinitSekaiHook(ClassNode cn, String stripPrefix) {
-        if (stripPrefix == null || stripPrefix.isEmpty()) {
+    private static boolean isSekaiLoaderCall(MethodInsnNode m, String stripPrefix, String loaderClass) {
+        if (m.getOpcode() != Opcodes.INVOKESTATIC || !"()V".equals(m.desc)) {
+            return false;
+        }
+        if (loaderClass != null && !loaderClass.isEmpty() && loaderClass.equals(m.owner)) {
+            return true;
+        }
+        if (stripPrefix != null && !stripPrefix.isEmpty()) {
+            return (stripPrefix + "loader/SekaiProtectionLoader").equals(m.owner) && "init".equals(m.name);
+        }
+        return false;
+    }
+
+    private static boolean isClassRegisterMethod(MethodNode mn) {
+        return (mn.access & (Opcodes.ACC_STATIC | Opcodes.ACC_NATIVE)) == (Opcodes.ACC_STATIC | Opcodes.ACC_NATIVE)
+                && "(Ljava/lang/invoke/MethodHandles$Lookup;)V".equals(mn.desc);
+    }
+
+    private static boolean stripClinitSekaiHook(ClassNode cn, String stripPrefix, String loaderClass, Set<String> removedRegisterNames) {
+        if ((stripPrefix == null || stripPrefix.isEmpty()) && (loaderClass == null || loaderClass.isEmpty()) && removedRegisterNames.isEmpty()) {
             return false;
         }
         MethodNode clinit = null;
@@ -321,32 +373,52 @@ public final class SekaiJarPatcher {
             return false;
         }
         List<AbstractInsnNode> real = new ArrayList<>();
-        for (AbstractInsnNode n = clinit.instructions.getFirst(); n != null && real.size() < 4; n = n.getNext()) {
+        for (AbstractInsnNode n = clinit.instructions.getFirst(); n != null; n = n.getNext()) {
             if (n.getType() == AbstractInsnNode.LABEL || n.getType() == AbstractInsnNode.LINE || n.getType() == AbstractInsnNode.FRAME) {
                 continue;
             }
             real.add(n);
         }
-        if (real.size() >= 3
-                && real.get(0) instanceof MethodInsnNode m0
-                && m0.getOpcode() == Opcodes.INVOKESTATIC
-                && (stripPrefix + "loader/SekaiProtectionLoader").equals(m0.owner)
-                && "init".equals(m0.name)
-                && "()V".equals(m0.desc)
-                && real.get(1) instanceof MethodInsnNode m1
-                && m1.getOpcode() == Opcodes.INVOKESTATIC
-                && "java/lang/invoke/MethodHandles".equals(m1.owner)
-                && "lookup".equals(m1.name)
-                && real.get(2) instanceof MethodInsnNode m2
-                && m2.getOpcode() == Opcodes.INVOKESTATIC
-                && cn.name.equals(m2.owner)
-                && "$sekaiLoader".equals(m2.name)) {
-            clinit.instructions.remove(real.get(0));
-            clinit.instructions.remove(real.get(1));
-            clinit.instructions.remove(real.get(2));
-            return true;
+        boolean modified = false;
+        Set<AbstractInsnNode> toRemove = new HashSet<>();
+        for (int i = 0; i < real.size(); i++) {
+            if (i + 2 < real.size()
+                    && real.get(i) instanceof MethodInsnNode m0
+                    && isSekaiLoaderCall(m0, stripPrefix, loaderClass)
+                    && real.get(i + 1) instanceof MethodInsnNode m1
+                    && m1.getOpcode() == Opcodes.INVOKESTATIC
+                    && "java/lang/invoke/MethodHandles".equals(m1.owner)
+                    && "lookup".equals(m1.name)
+                    && real.get(i + 2) instanceof MethodInsnNode m2
+                    && m2.getOpcode() == Opcodes.INVOKESTATIC
+                    && cn.name.equals(m2.owner)
+                    && "(Ljava/lang/invoke/MethodHandles$Lookup;)V".equals(m2.desc)
+                    && ("$sekaiLoader".equals(m2.name) || removedRegisterNames.contains(m2.name))) {
+                toRemove.add(real.get(i));
+                toRemove.add(real.get(i + 1));
+                toRemove.add(real.get(i + 2));
+                i += 2;
+                modified = true;
+            } else if (i + 1 < real.size()
+                    && real.get(i) instanceof MethodInsnNode m1
+                    && m1.getOpcode() == Opcodes.INVOKESTATIC
+                    && "java/lang/invoke/MethodHandles".equals(m1.owner)
+                    && "lookup".equals(m1.name)
+                    && real.get(i + 1) instanceof MethodInsnNode m2
+                    && m2.getOpcode() == Opcodes.INVOKESTATIC
+                    && cn.name.equals(m2.owner)
+                    && "(Ljava/lang/invoke/MethodHandles$Lookup;)V".equals(m2.desc)
+                    && ("$sekaiLoader".equals(m2.name) || removedRegisterNames.contains(m2.name))) {
+                toRemove.add(real.get(i));
+                toRemove.add(real.get(i + 1));
+                i += 1;
+                modified = true;
+            }
         }
-        return false;
+        for (AbstractInsnNode r : toRemove) {
+            clinit.instructions.remove(r);
+        }
+        return modified;
     }
 
     @SuppressWarnings("unchecked")
@@ -355,6 +427,7 @@ public final class SekaiJarPatcher {
         Path bundlePath = null;
         Path outJar = null;
         String stripPrefix = "";
+        String loaderClass = "";
         boolean keepLoader = false;
         boolean allowRemainingNative = false;
 
@@ -365,6 +438,7 @@ public final class SekaiJarPatcher {
                 case "--bundle" -> bundlePath = Path.of(args[++i]);
                 case "--out-jar" -> outJar = Path.of(args[++i]);
                 case "--strip-prefix" -> stripPrefix = args[++i];
+                case "--loader-class" -> loaderClass = args[++i];
                 case "--keep-loader" -> keepLoader = true;
                 case "--allow-remaining-native" -> allowRemainingNative = true;
                 default -> positional.add(args[i]);
@@ -376,7 +450,7 @@ public final class SekaiJarPatcher {
         if (srcJar == null || bundlePath == null || outJar == null) {
             throw new IllegalArgumentException(
                     "用法: SekaiJarPatcher (--src-jar <src.jar> --bundle <bundle.jsonl> --out-jar <out.jar> | <src.jar> <bundle.jsonl> <out.jar>) "
-                            + "[--strip-prefix <prefix>] [--keep-loader] [--allow-remaining-native]");
+                            + "[--strip-prefix <prefix>] [--loader-class <internal/Name>] [--keep-loader] [--allow-remaining-native]");
         }
 
         if (outJar.getParent() != null) {
@@ -417,10 +491,18 @@ public final class SekaiJarPatcher {
         int cleanedClinits = 0;
         if (!keepLoader) {
             for (ClassNode cn : classMap.values()) {
-                if (cn.methods.removeIf(m -> "$sekaiLoader".equals(m.name))) {
-                    removedLoaders++;
+                Set<String> removedNames = new HashSet<>();
+                cn.methods.removeIf(m -> {
+                    if ("$sekaiLoader".equals(m.name) || isClassRegisterMethod(m)) {
+                        removedNames.add(m.name);
+                        return true;
+                    }
+                    return false;
+                });
+                if (!removedNames.isEmpty()) {
+                    removedLoaders += removedNames.size();
                 }
-                if (stripClinitSekaiHook(cn, stripPrefix)) {
+                if (stripClinitSekaiHook(cn, stripPrefix, loaderClass, removedNames)) {
                     cleanedClinits++;
                 }
             }

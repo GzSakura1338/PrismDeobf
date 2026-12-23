@@ -38,6 +38,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_verify = sub.add_parser("verify-bundle", help="校验 prism.lift.v1 LiftBundle 目录完整性")
     p_verify.add_argument("bundle_dir", help="LiftBundle 输出目录")
 
+    p_sekai = sub.add_parser("sekai-restore", help="一键对 ZKM-Edit / Sekai Native+VMP JAR 执行脱壳、反虚拟化与字节码合回")
+    p_sekai.add_argument("input_jar", help="目标受保护 JAR 路径")
+    p_sekai.add_argument("-o", "--output", required=True, help="还原输出 JAR 路径")
+    p_sekai.add_argument("--work-dir", default=None, help="可选调试快照目录（默认纯内存临时目录）")
+    p_sekai.add_argument("--strip-prefix", default=None, help="覆盖自动识别的 Sekai 加载器包前缀")
+    p_sekai.add_argument("--keep-loader", action="store_true", help="保留加载器类与注册钩子")
+    p_sekai.add_argument("--allow-remaining-native", action="store_true", help="允许存在尚未还原的 native 方法")
+    p_sekai.add_argument("--no-verify", action="store_true", help="跳过输出 JAR 的 JVM 字节码校验")
+
     args = parser.parse_args(argv)
 
     if args.cmd == "run":
@@ -114,6 +123,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         ok = manifest.get("schema") == "prism.lift.v1" and len(lines) == manifest.get("functionCount")
         print(json.dumps({"ok": ok, "schema": manifest.get("schema"), "functions": len(lines)}, ensure_ascii=False))
         return 0 if ok else 1
+
+    if args.cmd == "sekai-restore":
+        from prismdeobf.sekai.pipeline import restore_sekai_jar
+
+        report = restore_sekai_jar(
+            args.input_jar,
+            args.output,
+            work_dir=args.work_dir,
+            strip_prefix=args.strip_prefix,
+            keep_loader=args.keep_loader,
+            allow_remaining_native=args.allow_remaining_native,
+            verify=not args.no_verify,
+        )
+        print(json.dumps(report.to_summary_dict(), ensure_ascii=False, indent=2))
+        return 0 if report.succeeded else 1
 
     return 2
 

@@ -1,13 +1,42 @@
 from __future__ import annotations
 
 from .config import DEFAULT_SEKAI_LAYOUT, SekaiImageLayout
-from .expr import (
+from .patcher import PatchResult, compile_sekai_patcher, find_asm_jars, patch_jar_with_bundle, verify_jar_bytecode
+from .pipeline import SekaiRestoreReport, restore_sekai_jar
+from .plugin import SEKAI_IR_KEY, SEKAI_MEM_KEY, SEKAI_VMS_KEY, SekaiDevirtPassFactory, SekaiJvmBundleEmitter, SekaiVmpPlugin
+from .stage1_unpack import (
+    ExecutorInfo,
+    SekaiLoaderArtifacts,
+    SekaiUnpackResult,
+    SekaiWorkspace,
+    bootstrap_sekai_session,
+    build_crc32_slicing4_tables,
+    capture_sekai_bindings,
+    classify_helper,
+    crc32_slicing4,
+    create_seeded_env,
+    dec_viat_ascii,
+    describe_jni_handle,
+    discover_sekai_layout,
+    extract_sekai_loader_artifacts,
+    feistel_crypt_inplace,
+    feistel_derive_state,
+    fnv1a64,
+    mangle_jni_class,
+    parse_stub_info,
+    resolve_sekai_helpers,
+    scan_sekai_jar_metadata,
+    static_unpack_sekai_pe64,
+    which_vm,
+)
+from .stage2_devirt import (
     Bin,
     Const,
     Expr,
     FlagCond,
     FlagsState,
     Handle,
+    HandlerSpec,
     JniFn,
     LocalMem,
     MemLoad,
@@ -17,31 +46,25 @@ from .expr import (
     SymState,
     Ternary,
     Un,
+    VmInsn,
+    VmSpec,
     compute_flags,
+    decode_one_insn,
+    devirtualize_cfg,
+    extract_vm_specs,
+    fold_block_pseudo,
     mk_bin,
     mk_un,
     unflatten_method,
 )
-from .helpers import (
-    capture_sekai_bindings,
-    classify_helper,
-    create_seeded_env,
-    describe_jni_handle,
-    mangle_jni_class,
-    parse_stub_info,
-    resolve_sekai_helpers,
-    which_vm,
-)
-from .ir_extractor import ExprPoolEncoder, extract_all_methods_ir, extract_method_ir, format_method_report
-from .jvm_lifter import MethodLifter, lift_ir_bundle, lift_method_ir, load_jar_method_static_flags
-from .patcher import PatchResult, compile_sekai_patcher, find_asm_jars, patch_jar_with_bundle, verify_jar_bytecode
-from .plugin import SEKAI_IR_KEY, SEKAI_MEM_KEY, SEKAI_VMS_KEY, SekaiDevirtPassFactory, SekaiJvmBundleEmitter, SekaiVmpPlugin
-from .vm_devirt import HandlerSpec, VmInsn, VmSpec, decode_one_insn, devirtualize_cfg, extract_vm_specs, fold_block_pseudo
+from .stage3_ir import ExprPoolEncoder, extract_all_methods_ir, extract_method_ir, extract_native_method_ir, format_method_report
+from .stage4_lift import MethodLifter, lift_ir_bundle, lift_method_ir, load_jar_method_static_flags
 
 __all__ = [
     "Bin",
     "Const",
     "DEFAULT_SEKAI_LAYOUT",
+    "ExecutorInfo",
     "Expr",
     "ExprPoolEncoder",
     "FlagCond",
@@ -59,7 +82,11 @@ __all__ = [
     "SekaiDevirtPassFactory",
     "SekaiImageLayout",
     "SekaiJvmBundleEmitter",
+    "SekaiLoaderArtifacts",
+    "SekaiRestoreReport",
+    "SekaiUnpackResult",
     "SekaiVmpPlugin",
+    "SekaiWorkspace",
     "StackPtr",
     "StaticMemory",
     "Sym",
@@ -78,6 +105,7 @@ __all__ = [
     "devirtualize_cfg",
     "extract_all_methods_ir",
     "extract_method_ir",
+    "extract_native_method_ir",
     "extract_vm_specs",
     "find_asm_jars",
     "fold_block_pseudo",
@@ -94,4 +122,16 @@ __all__ = [
     "unflatten_method",
     "verify_jar_bytecode",
     "which_vm",
+    "bootstrap_sekai_session",
+    "build_crc32_slicing4_tables",
+    "crc32_slicing4",
+    "dec_viat_ascii",
+    "discover_sekai_layout",
+    "extract_sekai_loader_artifacts",
+    "feistel_crypt_inplace",
+    "feistel_derive_state",
+    "fnv1a64",
+    "restore_sekai_jar",
+    "scan_sekai_jar_metadata",
+    "static_unpack_sekai_pe64",
 ]
